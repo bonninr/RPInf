@@ -22,12 +22,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: release, flags: "-O3" }
-          - { name: sanitizers, flags: "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined" }
+          - { name: release, flags: "-O3", tests: test_kernels test_wino test_dot test_layers test_tokens test_engine test_picture test_track test_watch test_draw test_flow }
+          - { name: sanitizers 1, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_dot }
+          - { name: sanitizers 2, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_kernels test_wino test_layers test_tokens test_draw }
+          - { name: sanitizers 3, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_engine test_picture test_track test_watch }
+          - { name: sanitizers 4, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_flow }
     env:
-      TESTS: test_kernels test_wino test_dot test_layers test_tokens test_engine test_picture test_track test_watch test_draw test_flow
+      TESTS: ${{ matrix.tests }}
+      UBSAN_OPTIONS: print_stacktrace=1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Processor
         run: |
           lscpu | grep -E "Model name|^CPU\(s\)|Vendor"
@@ -57,7 +61,7 @@ jobs:
     steps:
       - name: Tools
         run: apt-get update -qq && apt-get install -yqq --no-install-recommends g++ git ca-certificates python3-venv
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Build
         run: |
           python3 -m venv /tmp/build && /tmp/build/bin/pip install -q build
@@ -67,7 +71,7 @@ jobs:
           python3 -m venv /tmp/use && /tmp/use/bin/pip install -q dist/*.whl
           cp -r tests /tmp/tests && cd /tmp/tests && /tmp/use/bin/python -c "import rpinf; print(rpinf.__file__)"
           /tmp/use/bin/python test_python.py && /tmp/use/bin/python test_adapt.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package
           path: dist/*.whl
@@ -83,7 +87,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: package
           path: dist

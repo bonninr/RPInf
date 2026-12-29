@@ -435,8 +435,8 @@ inline float32x4_t exp4(float32x4_t x) {                    // relative error be
     const float32x4_t n = vrndnq_f32(vmulq_n_f32(vminq_f32(x, vdupq_n_f32(88)), 1.44269504f)), r = vfmsq_n_f32(vfmsq_n_f32(vminq_f32(x, vdupq_n_f32(88)), n, 0.693145752f), n, 1.42860677e-6f);
     float32x4_t p = vdupq_n_f32(1.3981999e-3f);
     for (float c : {8.3943509e-3f, 4.1666470e-2f, 0.16666577f, 0.5f, 1.f, 1.f}) p = vfmaq_f32(vdupq_n_f32(c), p, r);
-    const int32x4_t e = vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(vcvtq_s32_f32(n), 23));
-    return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_s32(e), vcgtq_f32(x, vdupq_n_f32(-87))));
+    const uint32x4_t e = vaddq_u32(vreinterpretq_u32_f32(p), vreinterpretq_u32_s32(vshlq_n_s32(vcvtq_s32_f32(n), 23)));     // wraps below -87
+    return vreinterpretq_f32_u32(vandq_u32(e, vcgtq_f32(x, vdupq_n_f32(-87))));
 }
 
 // Deformable attention: every head reads the maps of values at a few points around the centre of the box and adds them with weights from a
