@@ -1,7 +1,9 @@
 // Assignment against all permutations; the tracker on made-up scenes with known truth. test_track [file]: also writes the
-// scenes and our tracks, for the comparison with the reference implementation.
+// scenes and our tracks, for the comparison with the reference implementation. test_track - part parts: a share of the work.
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <random>
 
@@ -106,7 +108,8 @@ int main(int argc, char** argv) {
     std::uniform_real_distribution<float> u(0, 1);
     Assignment a;
     int bad = 0;
-    for (int k = 0; k < 20000; k++) {
+    const int part = argc > 3 ? atoi(argv[2]) : 0, parts = argc > 3 ? atoi(argv[3]) : 1;
+    for (int k = 0; k < (part ? 0 : 20000); k++) {
         const int n = int(g() % 7) + 1, m = int(g() % 7) + 1;
         const float limit = .3f + .7f * u(g);
         std::vector<float> c(size_t(n * m));
@@ -118,14 +121,14 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; i++) if (to[size_t(i)] >= 0) { bad += used[size_t(to[size_t(i)])]++ != 0, bad += c[size_t(i * m + to[size_t(i)])] >= limit, sum += c[size_t(i * m + to[size_t(i)])] - limit; }
         bad += std::fabs(sum - best) > 1e-4;
     }
-    printf("assignment: 20000 random problems against all permutations: %d wrong\n", bad);
+    if (!part) printf("assignment: 20000 random problems against all permutations: %d wrong\n", bad);
     struct { const char* name; int objects; double miss, wrong; } kinds[] = {{"easy", 10, .02, .5}, {"usual", 30, .05, 2}, {"crowded", 80, .08, 4}, {"extreme", 200, .08, 10}};
     TrackerOptions all, one = all, any = all;
     one.low = one.high;                 // without the round of weak detections
     any.match = .4f;                    // stricter pairs
-    FILE* file = argc > 1 ? fopen(argv[1], "wb") : nullptr;
+    FILE* file = argc > 1 && strcmp(argv[1], "-") ? fopen(argv[1], "wb") : nullptr;
     printf("%-8s %-22s %6s %7s %7s %7s %8s %6s %6s %9s %8s\n", "scene", "tracker", "MOTA", "IDF1", "missed", "wrong", "switches", "ids", "truth", "us/frame", "most us");
-    for (auto& k : kinds) for (int v = 0; v < 4; v++) {
+    for (auto& k : kinds) for (int v = 0; v < 4; v++) if ((int(&k - kinds) + v) % parts == part) {
         Score s{};
         double truth = 0;
         for (unsigned seed = 1; seed <= 3; seed++) {

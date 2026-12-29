@@ -21,11 +21,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:      # test_engine takes numbers of networks and of damaged files, the seed and the first number
+        include:      # test_engine takes numbers of networks and of damaged files, the seed and the first number; test_track a part and the number of parts
           - { name: release, tests: "test_kernels, test_wino, test_dot, test_layers, test_tokens, test_engine, test_picture, test_track, test_watch, test_draw, test_flow" }
           - { name: sanitizers dot, tests: "test_dot" }
           - { name: sanitizers kernels, tests: "test_kernels, test_wino, test_layers, test_tokens, test_draw" }
-          - { name: sanitizers pictures, tests: "test_picture, test_track, test_watch, test_flow" }
+          - { name: sanitizers pictures, tests: "test_picture, test_flow" }
+          - { name: sanitizers tracks 1, tests: "test_track - 0 4" }
+          - { name: sanitizers tracks 2, tests: "test_track - 1 4" }
+          - { name: sanitizers tracks 3, tests: "test_track - 2 4" }
+          - { name: sanitizers tracks 4, tests: "test_track - 3 4" }
+          - { name: sanitizers changes, tests: "test_watch" }
           - { name: sanitizers networks 1, tests: "test_engine 50 500 1 0" }
           - { name: sanitizers networks 2, tests: "test_engine 50 0 1 50, test_engine 0 500 1 500" }
           - { name: sanitizers networks 3, tests: "test_engine 50 0 1 100, test_engine 0 500 1 1000" }

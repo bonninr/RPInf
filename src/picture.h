@@ -220,14 +220,15 @@ inline void colour_row(const uint8_t* y, const uint8_t* uv, int n, const Matrix&
     const uint8x16_t ky = vdupq_n_u8(m.y);
     const uint8x8_t rv = vdup_n_u8(m.rv), gu = vdup_n_u8(m.gu), gv = vdup_n_u8(m.gv), bu = vdup_n_u8(m.bu);
     const int base = 64 - m.black * m.y - 128 * 128;       // rounding, black level, shift to signed bytes
-    const int16x8_t r0 = vdupq_n_s16(int16_t(-128 * m.rv)), g0 = vdupq_n_s16(int16_t(128 * (m.gu + m.gv))), b0 = vdupq_n_s16(int16_t(-128 * m.bu)), t0 = vdupq_n_s16(int16_t(base));
+    // Sums modulo 65536, so without signs; the results fit into signed numbers.
+    const uint16x8_t r0 = vdupq_n_u16(uint16_t(-128 * m.rv)), g0 = vdupq_n_u16(uint16_t(128 * (m.gu + m.gv))), b0 = vdupq_n_u16(uint16_t(-128 * m.bu)), t0 = vdupq_n_u16(uint16_t(base));
     for (int x = 0; x < n; x += 16) {
         const uint8x16_t l = vld1q_u8(y + x);
         const uint8x8x2_t c = vld2_u8(uv + x);
-        const int16x8_t a0 = vaddq_s16(vreinterpretq_s16_u16(vmull_u8(vget_low_u8(l), vget_low_u8(ky))), t0), a1 = vaddq_s16(vreinterpretq_s16_u16(vmull_high_u8(l, ky)), t0);
-        const int16x8_t r = vaddq_s16(vreinterpretq_s16_u16(vmull_u8(c.val[1], rv)), r0);
-        const int16x8_t g = vsubq_s16(g0, vreinterpretq_s16_u16(vmlal_u8(vmull_u8(c.val[0], gu), c.val[1], gv)));
-        const int16x8_t b = vaddq_s16(vreinterpretq_s16_u16(vmull_u8(c.val[0], bu)), b0);
+        const int16x8_t a0 = vreinterpretq_s16_u16(vaddq_u16(vmull_u8(vget_low_u8(l), vget_low_u8(ky)), t0)), a1 = vreinterpretq_s16_u16(vaddq_u16(vmull_high_u8(l, ky), t0));
+        const int16x8_t r = vreinterpretq_s16_u16(vaddq_u16(vmull_u8(c.val[1], rv), r0));
+        const int16x8_t g = vreinterpretq_s16_u16(vsubq_u16(g0, vmlal_u8(vmull_u8(c.val[0], gu), c.val[1], gv)));
+        const int16x8_t b = vreinterpretq_s16_u16(vaddq_u16(vmull_u8(c.val[0], bu), b0));
         auto both = [&](int16x8_t p, int16x8_t q) {        // doubled with saturation: the result is the upper byte
             const int16x8_t u = vqaddq_s16(p, p), v = vqaddq_s16(q, q);
             return vreinterpretq_s8_u8(vuzp2q_u8(vreinterpretq_u8_s16(u), vreinterpretq_u8_s16(v)));
