@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="RPInf">
+<defs><linearGradient id="g" x1="30" y1="0" x2="226" y2="0" gradientUnits="userSpaceOnUse"><stop stop-color="#FF8A00"/><stop offset="1" stop-color="#F0315B"/></linearGradient></defs>
+<rect width="256" height="256" rx="56" fill="#14212B"/><path fill="none" stroke-width="20" stroke="url(#g)" d="M91.62 154.03L164.38 101.97A32 32 0 1 1 164.38 154.03L91.62 101.97A32 32 0 1 0 91.62 154.03Z"/>
+</svg>

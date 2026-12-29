@@ -1,0 +1,93 @@
+name: ci
+# Tests every push and pull request on Arm and builds the Python package; a tag v1.2.3 also makes a release with it.
+# Runs by itself only in a public repository, where these runners are free. In a private one jobs use up the included minutes: there by hand only.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+permissions:
+  contents: read
+jobs:
+  engine:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    name: engine, ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: release, flags: "-O3" }
+          - { name: sanitizers, flags: "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined" }
+    env:
+      TESTS: test_kernels test_wino test_dot test_layers test_tokens test_engine test_picture test_track test_watch test_draw test_flow
+    steps:
+      - uses: actions/checkout@v6
+      - name: Processor
+        run: |
+          lscpu | grep -E "Model name|^CPU\(s\)|Vendor"
+          for f in asimdhp asimddp; do grep -qw $f /proc/cpuinfo || { echo "::error::this processor lacks $f"; exit 1; }; done
+      - name: Build
+        env:
+          F: "-std=c++20 -Wall -Wextra -mcpu=cortex-a76 -pthread -Isrc -Ibuild ${{ matrix.flags }}"
+        run: |
+          mkdir -p build
+          python3 kernels/neon.py build/neon_kernels.S
+          python3 kernels/build.py build/kernels.h
+          printf '%s\n' src/*.cpp build/neon_kernels.S | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
+          printf '%s\n' $TESTS | xargs -P4 -I{} sh -c 'g++ $F tests/{}.cpp build/*.o -o build/{}'
+          g++ $F apps/rpy.cpp build/*.o -o build/rpy
+      - name: Test
+        run: |
+          for t in $TESTS; do
+            s=$(date +%s); build/$t > build/$t.txt 2>&1 && r=passed || { r=FAILED; bad=1; }
+            echo "$t: $r after $(($(date +%s) - s)) s"; [ $r = passed ] || tail -n 30 build/$t.txt
+          done
+          exit ${bad:-0}
+  package:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm      # its C library is the oldest that the package has to run with
+    timeout-minutes: 15
+    steps:
+      - name: Tools
+        run: apt-get update -qq && apt-get install -yqq --no-install-recommends g++ git ca-certificates python3-venv
+      - uses: actions/checkout@v6
+      - name: Build
+        run: |
+          python3 -m venv /tmp/build && /tmp/build/bin/pip install -q build
+          /tmp/build/bin/python -m build --wheel
+      - name: Test the installed package
+        run: |
+          python3 -m venv /tmp/use && /tmp/use/bin/pip install -q dist/*.whl
+          cp -r tests /tmp/tests && cd /tmp/tests && /tmp/use/bin/python -c "import rpinf; print(rpinf.__file__)"
+          /tmp/use/bin/python test_python.py && /tmp/use/bin/python test_adapt.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist/*.whl
+  release:
+    if: ${{ github.ref_type == 'tag' && github.event_name == 'push' }}
+    needs: [engine, package]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: package
+          path: dist
+      - name: Release
+        run: |
+          ls dist/rpinf-"${TAG#v}"-*.whl || { echo "::error::the version in pyproject.toml is not ${TAG#v}"; exit 1; }
+          gh release create "$TAG" --verify-tag --generate-notes --title "RPInf ${TAG#v}" dist/*.whl

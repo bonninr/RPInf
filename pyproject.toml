@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rpinf"
+version = "0.1.0"
+description = "Vision networks on the Raspberry Pi 5: detection, masks, body points, turned boxes, classification"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE", "third_party/spleen/LICENSE"]
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+convert = ["onnx", "pillow"]
+quantize = ["onnx", "pillow", "torch"]
+files = ["pillow"]
