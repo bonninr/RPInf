@@ -21,12 +21,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: release, flags: "-O3", tests: test_kernels test_wino test_dot test_layers test_tokens test_engine test_picture test_track test_watch test_draw test_flow }
-          - { name: sanitizers 1, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_dot }
-          - { name: sanitizers 2, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_kernels test_wino test_layers test_tokens test_draw }
-          - { name: sanitizers 3, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_engine test_picture test_track test_watch }
-          - { name: sanitizers 4, flags: "-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined", tests: test_flow }
+        include:      # test_engine takes numbers of networks and of damaged files, the seed and the first number
+          - { name: release, tests: "test_kernels, test_wino, test_dot, test_layers, test_tokens, test_engine, test_picture, test_track, test_watch, test_draw, test_flow" }
+          - { name: sanitizers dot, tests: "test_dot" }
+          - { name: sanitizers kernels, tests: "test_kernels, test_wino, test_layers, test_tokens, test_draw" }
+          - { name: sanitizers pictures, tests: "test_picture, test_track, test_watch, test_flow" }
+          - { name: sanitizers networks 1, tests: "test_engine 50 500 1 0" }
+          - { name: sanitizers networks 2, tests: "test_engine 50 0 1 50, test_engine 0 500 1 500" }
+          - { name: sanitizers networks 3, tests: "test_engine 50 0 1 100, test_engine 0 500 1 1000" }
+          - { name: sanitizers networks 4, tests: "test_engine 50 0 1 150, test_engine 0 500 1 1500" }
     env:
       TESTS: ${{ matrix.tests }}
       UBSAN_OPTIONS: print_stacktrace=1
@@ -38,19 +41,21 @@ jobs:
           for f in asimdhp asimddp; do grep -qw $f /proc/cpuinfo || { echo "::error::this processor lacks $f"; exit 1; }; done
       - name: Build
         env:
-          F: "-std=c++20 -Wall -Wextra -mcpu=cortex-a76 -pthread -Isrc -Ibuild ${{ matrix.flags }}"
+          F: "-std=c++20 -Wall -Wextra -mcpu=cortex-a76 -pthread -Isrc -Ibuild ${{ matrix.name == 'release' && '-O3' || '-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined' }}"
         run: |
           mkdir -p build
           python3 kernels/neon.py build/neon_kernels.S
           python3 kernels/build.py build/kernels.h
           printf '%s\n' src/*.cpp build/neon_kernels.S | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
-          printf '%s\n' $TESTS | xargs -P4 -I{} sh -c 'g++ $F tests/{}.cpp build/*.o -o build/{}'
+          tr , '\n' <<< "$TESTS" | awk '{print $1}' | sort -u | xargs -P4 -I{} sh -c 'g++ $F tests/{}.cpp build/*.o -o build/{}'
           g++ $F apps/rpy.cpp build/*.o -o build/rpy
       - name: Test
         run: |
-          for t in $TESTS; do
-            s=$(date +%s); build/$t > build/$t.txt 2>&1 && r=passed || { r=FAILED; bad=1; }
-            echo "$t: $r after $(($(date +%s) - s)) s"; [ $r = passed ] || tail -n 30 build/$t.txt
+          IFS=, read -ra tests <<< "$TESTS"
+          for t in "${tests[@]}"; do
+            read -ra t <<< "$t"
+            s=$(date +%s); "build/${t[0]}" "${t[@]:1}" > build/log.txt 2>&1 && r=passed || { r=FAILED; bad=1; }
+            echo "${t[*]}: $r after $(($(date +%s) - s)) s"; [ $r = passed ] || tail -n 30 build/log.txt
           done
           exit ${bad:-0}
   package:
