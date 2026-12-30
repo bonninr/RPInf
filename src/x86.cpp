@@ -160,14 +160,21 @@ template <int A, bool P> void wino_out(const f16* in, const WinoOut* s, const f1
 }
 
 // ---- depthwise ----
-template <int K, int P, int A> RPY_IN void depthwise_block(const f16* const* p, const size_t* steps, int stride, const f16* w, f16* out, size_t out_step, V floor) {
+template <int K, int S, int P, int A> RPY_IN void depthwise_block(const f16* const* p, const size_t* steps, const f16* w, f16* out, size_t out_step, V floor) {
     V sum[P];
     times<P>([&](auto i) { sum[i] = load(w + K * K * 8); });
-    times<K>([&](auto r) {
+    times<K>([&](auto r) {              // every input is loaded once, for all pixels that need it
         const size_t s = steps[r];
-        times<K>([&](auto c) {
-            const V v = load(w + (r * K + c) * 8);
-            times<P>([&](auto i) { sum[i] = fma(v, load(p[r] + size_t(i * stride + c) * s), sum[i]); });
+        const f16* q = p[r];
+        V v[K];
+        times<K>([&](auto c) { v[c] = load(w + (r * K + c) * 8); });
+        times<(P - 1) * S + K>([&](auto column) {
+            const V x = load(q);
+            q += s;
+            times<K>([&](auto c) {
+                constexpr int from = decltype(column)::value - decltype(c)::value;
+                if constexpr (from >= 0 && from % S == 0 && from / S < P) sum[from / S] = fma(x, v[c], sum[from / S]);
+            });
         });
     });
     times<P>([&](auto i) { vst1q_f16(out + i * out_step, activate<A>(sum[i], floor)); });
@@ -179,9 +186,9 @@ template <int K, int S, int A> void depthwise_row(const f16* const* rows, const 
     out_step /= sizeof(f16);
     const V floor = all(least);
     auto next = [&](size_t pixels) { for (int r = 0; r < K; r++) p[r] += pixels * S * steps[r]; out += pixels * out_step, n -= pixels; };
-    while (n >= kPixels) depthwise_block<K, kPixels, A>(p, steps, S, w, out, out_step, floor), next(kPixels);
-    if (n >= 4) depthwise_block<K, 4, A>(p, steps, S, w, out, out_step, floor), next(4);
-    while (n) depthwise_block<K, 1, A>(p, steps, S, w, out, out_step, floor), next(1);
+    while (n >= kPixels) depthwise_block<K, S, kPixels, A>(p, steps, w, out, out_step, floor), next(kPixels);
+    if (n >= 4) depthwise_block<K, S, 4, A>(p, steps, w, out, out_step, floor), next(4);
+    while (n) depthwise_block<K, S, 1, A>(p, steps, w, out, out_step, floor), next(1);
 }
 }  // namespace
 
