@@ -1,5 +1,5 @@
 name: x86
-# The kernels for AVX2, on a standard runner: free in a public repository.
+# The kernels for AVX2 and for SSE4.1, on a standard runner: free in a public repository.
 on:
   push:
     branches: [avx2]
@@ -19,16 +19,16 @@ jobs:
       - name: Build
         run: |
           lscpu | grep -E "Model name|^CPU\(s\)|L2|L3"
-          grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo
           mkdir -p build
-          F="-std=c++20 -Wall -Wextra -mavx2 -mfma -mf16c -Isrc"
-          g++ $F -O3 src/avx2.cpp tests/test_kernels.cpp -o build/test_kernels & a=$!
-          g++ $F -O3 src/avx2.cpp tests/bench_float.cpp -o build/bench_float & b=$!
-          g++ $F -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined src/avx2.cpp tests/test_kernels.cpp -o build/test_sanitized & c=$!
-          wait $a && wait $b && wait $c
+          cat > build/one.sh <<'S'
+          case $1 in avx2) F="-mavx2 -mfma";; sse) F="-msse4.1";; esac
+          case $2 in sanitized) F="$F -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"; t=test_kernels;; *) F="$F -O3"; t=$2;; esac
+          g++ -std=c++20 -Wall -Wextra -Isrc $F src/x86.cpp tests/$t.cpp -o build/$2-$1
+          S
+          printf '%s\n' "avx2 sanitized" "sse sanitized" "avx2 test_kernels" "sse test_kernels" "avx2 bench_float" "sse bench_float" | xargs -P4 -L1 bash build/one.sh
       - name: Test
         run: |
-          for t in test_kernels test_sanitized; do
+          for t in test_kernels-avx2 sanitized-avx2 test_kernels-sse sanitized-sse; do
             build/$t > build/log.txt || bad=1
             grep -v ^PASS build/log.txt || true; echo "$t: $(grep -c ^PASS build/log.txt) passed"
           done
@@ -36,5 +36,5 @@ jobs:
       - name: Speed on one core
         run: |
           python3 -m venv /tmp/v && /tmp/v/bin/pip install -q onnx onnxruntime
-          echo RPInf; taskset -c 0 build/bench_float
+          for k in avx2 sse; do echo "RPInf, $k"; taskset -c 0 build/bench_float-$k; done
           echo ONNX Runtime; taskset -c 0 /tmp/v/bin/python tests/bench_float.py

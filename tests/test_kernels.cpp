@@ -169,7 +169,8 @@ int main() {
 #ifdef __aarch64__
         const V v = vreinterpretq_f16_u16(vdupq_n_u16(uint16_t(i)));
 #else
-        const V v = _mm256_cvtph_ps(_mm_set1_epi16(short(i)));
+        const int e = i >> 10 & 31, m = i & 1023;
+        const V v = vdupq_n_f16((i >> 15 ? -1.f : 1.f) * (e == 31 ? INFINITY : std::ldexp(float(e ? 1024 + m : m), std::max(e, 1) - 25)));
 #endif
         f16 from[8], to[8];
         vst1q_f16(from, v), vst1q_f16(to, silu(v));

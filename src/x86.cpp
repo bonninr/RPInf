@@ -1,6 +1,6 @@
-// The kernels of kernels/neon.py for x86 with AVX2 and FMA, behind the same interface: see src/nhwc.h and src/layers.h. Built from the same formulas;
-// 16 registers instead of 32 make the blocks smaller: 6 pixels or tiles of 16 outputs, 12 sums, 2 weights and one input.
-#ifdef __AVX2__
+// The kernels of kernels/neon.py for x86 with AVX2 and FMA or with SSE4.1, behind the same interface: see src/nhwc.h and src/layers.h. Built from the same formulas;
+// 16 registers instead of 32 make the blocks smaller: 6 pixels or tiles of 16 outputs with AVX2, 3 with SSE, are 12 sums.
+#ifndef __aarch64__
 #include <utility>
 
 #include "layers.h"
@@ -9,13 +9,18 @@ namespace rpy {
 namespace {
 #define RPY_IN inline __attribute__((always_inline))
 #define RPY_IN_LAMBDA __attribute__((always_inline))
-RPY_IN V load(const f16* p) { return _mm256_loadu_ps(p); }
-RPY_IN V fma(V a, V b, V c) { return _mm256_fmadd_ps(a, b, c); }        // a b + c
-RPY_IN V fnma(V a, V b, V c) { return _mm256_fnmadd_ps(a, b, c); }      // c - a b
-RPY_IN V all(float v) { return _mm256_set1_ps(v); }
+RPY_IN V load(const f16* p) { return vld1q_f16(p); }
+RPY_IN V fma(V a, V b, V c) { return vfmaq_f16(c, a, b); }        // a b + c
+RPY_IN V fnma(V a, V b, V c) { return vfmsq_f16(c, a, b); }      // c - a b
+RPY_IN V all(float v) { return vdupq_n_f16(v); }
+#ifdef __AVX2__
+constexpr int kSums = 12, kPixels = 8;          // vectors of 8 sums in a block of products; pixels at once of a depthwise layer
+#else
+constexpr int kSums = 6, kPixels = 4;
+#endif
 template <int A> RPY_IN V activate(V v, V floor) {
     if constexpr (A == SILU) return Silu()(v);
-    else if constexpr (A == RELU) return _mm256_max_ps(v, floor);
+    else if constexpr (A == RELU) return vmaxq_f16(v, floor);
     else return v;
 }
 template <int N, class F> RPY_IN void times(F&& f) {        // f(0) ... f(N - 1), each with a constant
@@ -26,50 +31,51 @@ template <int N, class F> RPY_IN void times(F&& f) {        // f(0) ... f(N - 1)
 enum Begin { BIAS, PLAIN, PLUS };
 template <int T, int N, Begin B, int A> void gemm_block(const f16* const* rows, size_t all_rows, size_t ks, size_t k8, const f16* w, f16* out, size_t step, V floor) {
     V sum[T][N];
-    times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = _mm256_setzero_ps(); }); });
+    times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = all(0); }); });
     const f16* const bias = w;
     if (B == BIAS) w += 8 * N;
     for (size_t s = 0; s < ks; s++, rows += all_rows) {
         const f16* p[T];
         times<T>([&](auto t) { p[t] = rows[t]; });
         for (size_t c = 0; c < 8 * k8; c++, w += 8 * N) {
-            V v[N];
-            times<N>([&](auto j) { v[j] = load(w + 8 * j); });
-            times<T>([&](auto t) { const V x = _mm256_broadcast_ss(p[t] + c); times<N>([&](auto j) { sum[t][j] = fma(x, v[j], sum[t][j]); }); });
+            V v[N];                     // SSE has no registers left to keep them in
+            if (kSums == 12) times<N>([&](auto j) { v[j] = load(w + 8 * j); });
+            times<T>([&](auto t) { const V x = all(*(p[t] + c)); times<N>([&](auto j) { sum[t][j] = fma(x, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
         }
     }
     times<T>([&](auto t) {
         times<N>([&](auto j) {
             V v = sum[t][j];
-            if (B == BIAS) v = _mm256_add_ps(v, load(bias + 8 * j));
-            if (B == PLUS) v = _mm256_add_ps(v, load(rows[t] + 8 * j));
-            _mm256_storeu_ps(reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + t * step) + 8 * j, activate<A>(v, floor));
+            if (B == BIAS) v = vaddq_f16(v, load(bias + 8 * j));
+            if (B == PLUS) v = vaddq_f16(v, load(rows[t] + 8 * j));
+            vst1q_f16(reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + t * step) + 8 * j, activate<A>(v, floor));
         });
     });
 }
-template <int T, int N, Begin B, int A> void gemm(const f16* const* rows, size_t ks, size_t k8, const f16* w, f16* out, size_t step, f16 floor) {
-    constexpr int F = N == 2 && T > kRun ? 4 : T;           // 7 and 8 pixels in two parts
-    gemm_block<F, N, B, A>(rows, T, ks, k8, w, out, step, all(floor));
-    if constexpr (F < T) gemm_block<T - F, N, B, A>(rows + F, T, ks, k8, w, reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + F * step), step, all(floor));
+template <int T, int N, Begin B, int A, int F = 0, int M = T> void gemm(const f16* const* rows, size_t ks, size_t k8, const f16* w, f16* out, size_t step, f16 floor) {
+    if constexpr (M * N > kSums) {      // pixels F to F + M of T, in two parts
+        gemm<T, N, B, A, F, (M + 1) / 2>(rows, ks, k8, w, out, step, floor);
+        gemm<T, N, B, A, F + (M + 1) / 2, M / 2>(rows, ks, k8, w, out, step, floor);
+    } else gemm_block<M, N, B, A>(rows + F, T, ks, k8, w, reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + F * step), step, all(floor));
 }
 
 template <int T, int N> void wino_block(const f16* x, const f16* w, f16* y, size_t k, size_t tile) {
     V sum[T][N];
-    times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = _mm256_setzero_ps(); }); });
+    times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = all(0); }); });
     for (size_t c = 0; c < k; c++, w += 8 * N) {
         V v[N];
-        times<N>([&](auto j) { v[j] = load(w + 8 * j); });
-        times<T>([&](auto t) { const V a = _mm256_broadcast_ss(x + t * tile + c); times<N>([&](auto j) { sum[t][j] = fma(a, v[j], sum[t][j]); }); });
+        if (kSums == 12) times<N>([&](auto j) { v[j] = load(w + 8 * j); });
+        times<T>([&](auto t) { const V a = all(*(x + t * tile + c)); times<N>([&](auto j) { sum[t][j] = fma(a, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
     }
-    times<T>([&](auto t) { times<N>([&](auto j) { _mm256_storeu_ps(y + (t * N + j) * 8, sum[t][j]); }); });
+    times<T>([&](auto t) { times<N>([&](auto j) { vst1q_f16(y + (t * N + j) * 8, sum[t][j]); }); });
+}
+template <int T, int N> void wino_tiles(const f16* x, const f16* w, f16* y, size_t k) {
+    if constexpr (T * N > kSums) wino_tiles<(T + 1) / 2, N>(x, w, y, k), wino_tiles<T / 2, N>(x + (T + 1) / 2 * k, w, y + (T + 1) / 2 * N * 8, k);
+    else wino_block<T, N>(x, w, y, k, k);
 }
 template <int T, int N> void wino_mul(const f16* x, const f16* w, f16* y, size_t k_bytes, size_t step_bytes, size_t n) {
-    constexpr int F = T <= 6 ? T : (T + 1) / 2;
     const size_t k = k_bytes / sizeof(f16);
-    for (; n--; x += step_bytes / sizeof(f16), w += k * 8 * N, y += T * N * 8) {
-        wino_block<F, N>(x, w, y, k, k);
-        if constexpr (F < T) wino_block<T - F, N>(x + F * k, w, y + F * N * 8, k, k);
-    }
+    for (; n--; x += step_bytes / sizeof(f16), w += k * 8 * N, y += T * N * 8) wino_tiles<T, N>(x, w, y, k);
 }
 
 // ---- transforms, see wino_six and wino_out in kernels/neon.py ----
@@ -78,17 +84,17 @@ template <class X, class Y> RPY_IN void six(X&& x, Y&& y) {     // x(0..5) -> y(
     const V x0 = x(0), x1 = x(1), x2 = x(2), x3 = x(3), x4 = x(4), x5 = x(5);
     const V sum = all(a2 + b2), product = all(a2 * b2);
     y(0, fma(x0, product, fnma(x2, sum, x4)));
-    const V e = fnma(x2, all(b2), x4), o = _mm256_mul_ps(fnma(x1, all(b2), x3), all(a1));
-    y(1, _mm256_add_ps(e, o)), y(2, _mm256_sub_ps(e, o));
-    const V g = fnma(x2, all(a2), x4), u = _mm256_mul_ps(fnma(x1, all(a2), x3), all(b1));
-    y(3, _mm256_add_ps(g, u)), y(4, _mm256_sub_ps(g, u));
+    const V e = fnma(x2, all(b2), x4), o = vmulq_f16(fnma(x1, all(b2), x3), all(a1));
+    y(1, vaddq_f16(e, o)), y(2, vsubq_f16(e, o));
+    const V g = fnma(x2, all(a2), x4), u = vmulq_f16(fnma(x1, all(a2), x3), all(b1));
+    y(3, vaddq_f16(g, u)), y(4, vsubq_f16(g, u));
     y(5, fma(x1, product, fnma(x3, sum, x5)));
 }
 template <class M, class Y> RPY_IN void four(M&& m, Y&& y) {    // without the powers of a
     const V m1 = m(1), m2 = m(2), m3 = m(3), m4 = m(4);
-    const V s = _mm256_add_ps(m1, m2), d = _mm256_sub_ps(m1, m2), t = _mm256_add_ps(m3, m4), e = _mm256_sub_ps(m3, m4);
-    y(0, _mm256_add_ps(_mm256_add_ps(m(0), s), t));
-    y(1, fma(e, all(2), d)), y(2, fma(t, all(4), s)), y(3, fma(e, all(8), _mm256_add_ps(m(5), d)));
+    const V s = vaddq_f16(m1, m2), d = vsubq_f16(m1, m2), t = vaddq_f16(m3, m4), e = vsubq_f16(m3, m4);
+    y(0, vaddq_f16(vaddq_f16(m(0), s), t));
+    y(1, fma(e, all(2), d)), y(2, fma(t, all(4), s)), y(3, fma(e, all(8), vaddq_f16(m(5), d)));
 }
 constexpr float power(int n) { return n ? a1 * power(n - 1) : 1; }
 
@@ -105,8 +111,8 @@ template <int A, bool P> void wino_out(const f16* in, const WinoOut* s, const f1
             times<4>([&](auto c) {
                 four([&](int r) RPY_IN_LAMBDA { return half[r][c]; }, [&](int r, V x) RPY_IN_LAMBDA {
                     x = activate<A>(fma(x, all(power(r + c)), b), floor);
-                    if (P) x = _mm256_add_ps(x, load(plus + size_t(r) * plus_row + size_t(c) * plus_column + v));
-                    _mm256_storeu_ps(y + size_t(r) * row + size_t(c) * column + v, x);
+                    if (P) x = vaddq_f16(x, load(plus + size_t(r) * plus_row + size_t(c) * plus_column + v));
+                    vst1q_f16(y + size_t(r) * row + size_t(c) * column + v, x);
                 });
             });
         }
@@ -123,7 +129,7 @@ template <int K, int P, int A> RPY_IN void depthwise_block(const f16* const* p, 
             times<P>([&](auto i) { sum[i] = fma(v, load(p[r] + size_t(i * stride + c) * s), sum[i]); });
         });
     });
-    times<P>([&](auto i) { _mm256_storeu_ps(out + i * out_step, activate<A>(sum[i], floor)); });
+    times<P>([&](auto i) { vst1q_f16(out + i * out_step, activate<A>(sum[i], floor)); });
 }
 template <int K, int S, int A> void depthwise_row(const f16* const* rows, const f16* w, f16* out, size_t, size_t out_step, size_t n, const size_t* row_step, f16 least) {
     const f16* p[K];
@@ -132,7 +138,7 @@ template <int K, int S, int A> void depthwise_row(const f16* const* rows, const 
     out_step /= sizeof(f16);
     const V floor = all(least);
     auto next = [&](size_t pixels) { for (int r = 0; r < K; r++) p[r] += pixels * S * steps[r]; out += pixels * out_step, n -= pixels; };
-    while (n >= 8) depthwise_block<K, 8, A>(p, steps, S, w, out, out_step, floor), next(8);
+    while (n >= kPixels) depthwise_block<K, kPixels, A>(p, steps, S, w, out, out_step, floor), next(kPixels);
     if (n >= 4) depthwise_block<K, 4, A>(p, steps, S, w, out, out_step, floor), next(4);
     while (n) depthwise_block<K, 1, A>(p, steps, S, w, out, out_step, floor), next(1);
 }
@@ -149,7 +155,7 @@ WinoMul* const rpy_wino_mul_table[2][kTiles] = {MUL(2), MUL(1)};
 void rpy_wino_start(const f16* const* pixels, f16* carry, size_t vectors) {
     for (size_t v = 0; v < 8 * vectors; v += 8, carry += 24 * 8)
         for (int c = 0; c < 2; c++)
-            six([&](int r) RPY_IN_LAMBDA { return load(pixels[6 * c + r] + v); }, [&](int f, V x) RPY_IN_LAMBDA { _mm256_storeu_ps(carry + (6 * c + f) * 8, x); });
+            six([&](int r) RPY_IN_LAMBDA { return load(pixels[6 * c + r] + v); }, [&](int f, V x) RPY_IN_LAMBDA { vst1q_f16(carry + (6 * c + f) * 8, x); });
 }
 void rpy_wino_in(const WinoIn* s, f16* out) {
     const size_t column = s->column / sizeof(f16), step = s->step / sizeof(f16), tile = s->tile_step / sizeof(f16);
@@ -163,11 +169,11 @@ void rpy_wino_in(const WinoIn* s, f16* out) {
             times<4>([&](auto c) {
                 six([&](int r) RPY_IN_LAMBDA { return load(s->rows[r] + from + c * column); }, [&](int f, V y) RPY_IN_LAMBDA {
                     x[c][f] = y;
-                    if (c >= 2) _mm256_storeu_ps(kept + ((c - 2) * 6 + f) * 8, y);
+                    if (c >= 2) vst1q_f16(kept + ((c - 2) * 6 + f) * 8, y);
                 });
             });
             times<6>([&](auto r) {
-                six([&](int c) RPY_IN_LAMBDA { return c < 2 ? load(old + (6 * c + r) * 8) : x[c - 2][r]; }, [&](int f, V y) RPY_IN_LAMBDA { _mm256_storeu_ps(to + size_t(6 * r + f) * step, y); });
+                six([&](int c) RPY_IN_LAMBDA { return c < 2 ? load(old + (6 * c + r) * 8) : x[c - 2][r]; }, [&](int f, V y) RPY_IN_LAMBDA { vst1q_f16(to + size_t(6 * r + f) * step, y); });
             });
         }
 }
