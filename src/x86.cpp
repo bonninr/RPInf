@@ -91,6 +91,9 @@ template <int T, int N, int A, bool B, int F, int M> __attribute__((noinline)) v
             times<M>([&](auto t) RPY_IN_LAMBDA { const Sums x = two_values(p[t] + c); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = add_products(sum[t][j], x, q + 16 * j); }); });
     }
     times<M>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA {
+#ifdef RPY_BARRIER
+        in_register(sum[t][j]);
+#endif
         const V s = vmulq_f16(load(scale + 8 * j), all(unit)), v = as_floats(sum[t][j]);
         vst1q_f16(reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + (F + t) * step) + 8 * j, B ? activate<A>(fma(v, s, load(bias + 8 * j)), all(floor)) : vmulq_f16(v, s));
     }); });

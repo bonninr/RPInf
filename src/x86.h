@@ -26,6 +26,7 @@ inline V two_to(V n) { return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_e
 // Sums of products of 16-bit integers: twice as many at once as with floats.
 using Sums = __m256i;
 inline Sums no_sums() { return _mm256_setzero_si256(); }
+inline void in_register(Sums& s) { asm("" : "+x"(s)); }
 inline Sums two_values(const int16_t* p) { return _mm256_castps_si256(_mm256_broadcast_ss(reinterpret_cast<const float*>(p))); }    // straight from memory
 inline Sums add_products(Sums s, Sums x, const int16_t* w) { return _mm256_add_epi32(s, _mm256_madd_epi16(x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w)))); }
 inline V as_floats(Sums s) { return _mm256_cvtepi32_ps(s); }
@@ -52,6 +53,7 @@ inline V two_to(V n) {
 }
 struct Sums { __m128i l, h; };
 inline Sums no_sums() { return {_mm_setzero_si128(), _mm_setzero_si128()}; }
+inline void in_register(Sums& s) { asm("" : "+x"(s.l), "+x"(s.h)); }
 inline Sums two_values(const int16_t* p) { const __m128i a = _mm_castps_si128(_mm_load1_ps(reinterpret_cast<const float*>(p))); return {a, a}; }
 inline Sums add_products(Sums s, Sums x, const int16_t* w) {
     auto f = [&](__m128i a, __m128i b, const int16_t* q) { return _mm_add_epi32(a, _mm_madd_epi16(b, _mm_loadu_si128(reinterpret_cast<const __m128i*>(q)))); };
