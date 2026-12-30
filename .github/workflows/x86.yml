@@ -40,9 +40,9 @@ jobs:
           python3 - <<'P'
           import re
           for f in re.split(r"\n\n", open("build/x.s").read()):
-              if re.search(r"wino_pairs<6, 2>|::pairs<6, 2, 0, 0, 6>|wino_mul<6, 2>", f.split("\n")[0]):
+              if re.search(r"wino_pairs_tiles<6, 2>|::pairs<6, 2, 0, 0, 6>|pair_sums<6, 2", f.split("\n")[0]):
                   l = f.split("\n"); at = [i for i, x in enumerate(l) if "vpmaddwd" in x or "vfmadd" in x]
-                  print(len(l), "lines"); print("\n".join([l[0]] + l[max(0, at[0] - 6):at[0] + 48]))
+                  print(l[0], len(l), "lines"); at and print("\n".join([l[0]] + l[max(0, at[0] - 6):at[0] + 48]))
           P
       - name: Speed on one core
         run: |
