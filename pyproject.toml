@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpinf"
-version = "0.1.0"
+version = "0.1.1"
 description = "Vision networks on the Raspberry Pi 5: detection, masks, body points, turned boxes, classification"
 readme = "README.md"
 license = "MIT"
