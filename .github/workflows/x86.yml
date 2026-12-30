@@ -38,11 +38,11 @@ jobs:
           g++ -std=c++20 -mavx2 -mfma -Isrc -O3 -c src/x86.cpp -o build/x.o
           objdump -d --no-show-raw-insn -C build/x.o > build/x.s
           python3 - <<'P'
-          import re
+          import re        # the inner loops may not store their sums
           for f in re.split(r"\n\n", open("build/x.s").read()):
-              if re.search(r"wino_pairs_tiles<6, 2>|::pairs<6, 2, 0, 0, 6>|pair_sums<6, 2", f.split("\n")[0]):
-                  l = f.split("\n"); at = [i for i, x in enumerate(l) if "vpmaddwd" in x or "vfmadd" in x]
-                  print(l[0], len(l), "lines"); at and print("\n".join([l[0]] + l[max(0, at[0] - 6):at[0] + 48]))
+              if re.search(r"wino_pairs_tiles<6, 2>|::pairs<6, 2, 0, 0, 6>|wino_block<6, 2>", f.split("\n")[0]):
+                  l = f.split("\n"); at = [i for i, x in enumerate(l) if "vpmaddwd" in x or "vfmadd" in x][:12]
+                  if at: print(l[0][17:90], "stores in the loop:", sum("mm" in x and "),%ymm" not in x and x.rstrip().endswith(")") for x in l[at[0]:at[-1]]))
           P
       - name: Speed on one core
         run: |

@@ -79,9 +79,10 @@ template <int T, int N> void wino_mul(const f16* x, const f16* w, f16* y, size_t
 }
 
 // ---- products of 16-bit integers, see src/nhwc.h ----
-template <int T, int N, class P> RPY_IN void pair_sums(Sums (&sum)[T][N], P&& p, size_t k, const int16_t*& w) {
+// The pointers have to be in an array: computed in the loop, they made GCC keep the sums in memory.
+template <int T, int N> RPY_IN void pair_sums(Sums (&sum)[T][N], const int16_t* const (&p)[T], size_t k, const int16_t*& w) {
     for (size_t c = 0; c < k; c += 2, w += 16 * N)
-        times<T>([&](auto t) { const Sums x = two_values(p(t) + c); times<N>([&](auto j) { sum[t][j] = add_products(sum[t][j], x, w + 16 * j); }); });
+        times<T>([&](auto t) { const Sums x = two_values(p[t] + c); times<N>([&](auto j) { sum[t][j] = add_products(sum[t][j], x, w + 16 * j); }); });
 }
 template <int T, int N, int A, int F = 0, int M = T> void pairs(const int16_t* const* rows, size_t ks, size_t k8, const f16* w, f16* out, size_t step, f16 floor, f16 unit) {
     if constexpr (M * N > kSums) {
@@ -94,7 +95,7 @@ template <int T, int N, int A, int F = 0, int M = T> void pairs(const int16_t* c
         for (size_t s = 0; s < ks; s++) {
             const int16_t* p[M];
             times<M>([&](auto t) { p[t] = rows[s * T + F + t]; });
-            pair_sums<M, N>(sum, [&](int t) RPY_IN_LAMBDA { return p[t]; }, 8 * k8, q);
+            pair_sums<M, N>(sum, p, 8 * k8, q);
         }
         times<M>([&](auto t) { times<N>([&](auto j) {
             const V v = fma(as_floats(sum[t][j]), vmulq_f16(load(w + 8 * (N + j)), all(unit)), load(w + 8 * j));
@@ -108,7 +109,9 @@ template <int T, int N> void wino_pairs_tiles(const int16_t* x, const f16* w, f1
         Sums sum[T][N];
         times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = no_sums(); }); });
         const int16_t* q = reinterpret_cast<const int16_t*>(w + 8 * N);
-        pair_sums<T, N>(sum, [&](int t) RPY_IN_LAMBDA { return x + size_t(t) * k; }, k, q);
+        const int16_t* p[T];
+        times<T>([&](auto t) { p[t] = x + size_t(t) * k; });
+        pair_sums<T, N>(sum, p, k, q);
         times<N>([&](auto j) { const V scale = vmulq_f16(load(w + 8 * j), all(unit)); times<T>([&](auto t) { vst1q_f16(y + (t * N + j) * 8, vmulq_f16(as_floats(sum[t][j]), scale)); }); });
     }
 }
