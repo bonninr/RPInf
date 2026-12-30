@@ -23,6 +23,13 @@ inline V vdivq_f16(V a, V b) { return _mm256_div_ps(a, b); }
 inline V vabsq_f16(V a) { return _mm256_andnot_ps(_mm256_set1_ps(-0.f), a); }
 inline V vrndnq_f16(V a) { return _mm256_round_ps(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC); }
 inline V two_to(V n) { return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23)); }   // n: whole numbers
+// Sums of products of 16-bit integers: twice as many at once as with floats.
+using Sums = __m256i;
+inline Sums no_sums() { return _mm256_setzero_si256(); }
+inline Sums two_values(const int16_t* p) { int32_t v; __builtin_memcpy(&v, p, 4); return _mm256_set1_epi32(v); }
+inline Sums add_products(Sums s, Sums x, const int16_t* w) { return _mm256_add_epi32(s, _mm256_madd_epi16(x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w)))); }
+inline V as_floats(Sums s) { return _mm256_cvtepi32_ps(s); }
+inline void store_rounded(int16_t* p, V v) { const __m256i i = _mm256_cvtps_epi32(v); _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packs_epi32(_mm256_castsi256_si128(i), _mm256_extracti128_si256(i, 1))); }
 #else
 // SSE4.1: two registers for 8 values, and products are rounded before they are added.
 struct V { __m128 l, h; };
@@ -43,8 +50,18 @@ inline V two_to(V n) {
     auto f = [](__m128 v) { return _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(_mm_cvtps_epi32(v), _mm_set1_epi32(127)), 23)); };
     return {f(n.l), f(n.h)};
 }
+struct Sums { __m128i l, h; };
+inline Sums no_sums() { return {_mm_setzero_si128(), _mm_setzero_si128()}; }
+inline Sums two_values(const int16_t* p) { int32_t v; __builtin_memcpy(&v, p, 4); const __m128i a = _mm_set1_epi32(v); return {a, a}; }
+inline Sums add_products(Sums s, Sums x, const int16_t* w) {
+    auto f = [&](__m128i a, __m128i b, const int16_t* q) { return _mm_add_epi32(a, _mm_madd_epi16(b, _mm_loadu_si128(reinterpret_cast<const __m128i*>(q)))); };
+    return {f(s.l, x.l, w), f(s.h, x.h, w + 8)};
+}
+inline V as_floats(Sums s) { return {_mm_cvtepi32_ps(s.l), _mm_cvtepi32_ps(s.h)}; }
+inline void store_rounded(int16_t* p, V v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packs_epi32(_mm_cvtps_epi32(v.l), _mm_cvtps_epi32(v.h))); }
 #endif
 using float16x8_t = V;
+inline f16 vmaxvq_f16(V a) { f16 v[8]; vst1q_f16(v, a); for (int i = 1; i < 8; i++) v[0] = v[0] < v[i] ? v[i] : v[0]; return v[0]; }
 inline V vmulq_n_f16(V a, f16 b) { return vmulq_f16(a, vdupq_n_f16(b)); }
 
 // While this object lives, subnormal numbers count as zero on this thread: they would take a hundred times as long.

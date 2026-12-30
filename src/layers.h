@@ -142,6 +142,16 @@ inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Ac
     int in0 = std::clamp((pad + s - 1) / s, x0, x1), in1 = std::clamp((x.w - k + pad) / s + 1, in0, x1);
     if (x.w <= kNarrow) in0 = in1 = x1;
     f16* const strip = scratch(size_t(rows) * size_t(kNarrow + k) * 8);
+    auto inside = [&](int c, int r, int a, int b) {
+        const f16* p[5];
+        size_t steps[5];
+        for (int j = 0; j < k; j++) {
+            const int i = r * s - pad + j;
+            const bool in = i >= 0 && i < x.h;
+            p[j] = in ? at(x, i, a * s - pad) + c : kZeros, steps[j] = in ? step : 0;
+        }
+        row(p, w + c * (k * k + 1), at(y, r, a) + c, step, out_step, size_t(b - a), steps, act.floor);
+    };
     for (int c = 0; c < y.c; c += 8) {  // along the rows, so that the weights stay in registers
         const f16* const v = w + c * (k * k + 1);
         auto edge = [&](int a, int b) {
@@ -161,18 +171,14 @@ inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Ac
             }
         };
         edge(x0, in0);
-        for (int r = r0; r < r1 && in0 < in1; r++) {
-            const f16* p[5];
-            size_t steps[5];
-            for (int j = 0; j < k; j++) {
-                const int i = r * s - pad + j;
-                const bool in = i >= 0 && i < x.h;
-                p[j] = in ? at(x, i, in0 * s - pad) + c : kZeros, steps[j] = in ? step : 0;
-            }
-            row(p, v, at(y, r, in0) + c, step, out_step, size_t(in1 - in0), steps, act.floor);
-        }
+#ifdef __aarch64__
+        for (int r = r0; r < r1 && in0 < in1; r++) inside(c, r, in0, in1);
+#endif
         edge(in1, x1);
     }
+#ifndef __aarch64__     // a few pixels of all channels: those of a whole row are a power of two apart and push each other out of the first cache
+    for (int r = r0; r < r1; r++) for (int a = in0; a < in1; a += 8) for (int c = 0; c < y.c; c += 8) inside(c, r, a, std::min(in1, a + 8));
+#endif
 }
 inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Act act, int r0, int r1) { depthwise(x, y, k, s, w, act, r0, r1, 0, y.w); }
 

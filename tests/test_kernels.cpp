@@ -76,6 +76,28 @@ int main() {
             const int n = oh * ow, m = n * 2 / 5;
             for (auto [a, b] : {std::pair{0, m}, {m, n}}) conv_direct(x, y, q.k, q.s, pad, w0, limited(q.act), a, b);
         }
+#ifndef __aarch64__
+        double apart = 0;           // the same layer with products of 16-bit integers
+        if (wino || q.kind == DIRECT) {
+            std::vector<f16> v2, y2, s2;
+            Map z{aligned(y2, size_t(oh) * ow * y.cs), q.o, oh, ow, y.cs};
+            f16 *const w2 = aligned(v2, size_t(wino ? 36 : k2) * (K / 2 + 2) * (O + 16)), *d2 = w2;
+            f16* const b2 = aligned(s2, wino ? wino_scratch(q.c, true) : pairs_scratch(q.c, q.w, q.k, q.h + 1));
+            for (int g = 0, n; g < O; g += n) {
+                n = O - g <= 8 ? 8 : 16;
+                if (!wino) pack_pairs(d2, n, k2 * K, [&](int o, int i) { return weight(g + o, i % K < q.c ? i % K : -1, i / K); }, [&](int o) { return bias[g + o]; }), d2 += pairs_size(k2 * K, n);
+                else for (int f = 0; f < 36; f++, d2 += (K / 2 + 1) * n)
+                    pack_wino_dot(d2, n, K, [&](int o, int c) { double v = 0; for (int t = 0; t < 9; t++) v += G[f / 6][t / 3] * G[f % 6][t % 3] * weight(g + o, c < q.c ? c : -1, t); return v; });
+            }
+            const int rows = (oh + 3) / 4, m = oh * ow * 2 / 5;
+            if (wino) conv_wino(x, z, w2, b0, q.kind == WINO_PLUS ? &p : nullptr, limited(q.act), 0, rows / 2, b2, true), conv_wino(x, z, w2, b0, q.kind == WINO_PLUS ? &p : nullptr, limited(q.act), rows / 2, rows, b2, true);
+            else conv_pairs(x, z, q.k, q.s, pad, w2, limited(q.act), 0, m, b2), conv_pairs(x, z, q.k, q.s, pad, w2, limited(q.act), m, oh * ow, b2);
+            for (int n = 0; n < oh * ow; n++) for (int o = 0; o < q.o; o++) { const double e = std::fabs(double(pixel(z, n)[o]) - double(pixel(y, n)[o])); apart = std::max(apart, std::isnan(e) ? 1e9 : e); }
+            const bool fine = apart < 0.002;
+            bad += !fine;
+            printf("%s 16-bit products %-20s %3d -> %3d %dx%d k%d s%d act %d: at most %.6f from floats\n", fine ? "PASS" : "FAIL", names[q.kind], q.c, q.o, q.w, q.h, q.k, q.s, q.act, apart);
+        }
+#endif
         double worst = 0, spill = 0, top = 1;
         for (int r = 0; r < oh; r++)
             for (int i = 0; i < ow; i++) {

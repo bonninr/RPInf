@@ -12,13 +12,18 @@
 
 namespace rpy {
 #ifdef __aarch64__
-constexpr bool kDots = true;                             // there are kernels for 8-bit products
 constexpr int kRun = 8, kTiles = 10;                     // pixels of a product, tiles in a batch
 #else
-constexpr bool kDots = false;
 constexpr int kRun = 6, kTiles = 12;
 #endif
 constexpr size_t kSize = sizeof(f16);
+#ifndef RPY_DOT_TILES
+#ifdef __aarch64__
+#define RPY_DOT_TILES 5
+#else
+#define RPY_DOT_TILES 12
+#endif
+#endif
 struct Map {
     f16* p;
     int c, h, w, cs;
@@ -56,7 +61,7 @@ extern "C" WinoMul* const rpy_wino_mul_table[2][kTiles];  // [16 outputs, 8 outp
 
 extern "C" void rpy_wino_quantize(const f16* x, int8_t* q, size_t vectors, size_t frequencies, f16* scales);
 using WinoDot = void(const int8_t* x, const void* w, f16* y, size_t k_bytes, size_t step_bytes, size_t n, const f16* scales, size_t y_step_bytes);
-extern "C" WinoDot* const rpy_wino_dot_table[2][5];  // [16 outputs, 8 outputs][tiles - 1]
+extern "C" WinoDot* const rpy_wino_dot_table[2][RPY_DOT_TILES];  // [16 outputs, 8 outputs][tiles - 1]
 
 alignas(64) inline const f16 kZeros[8 * 1024] = {};
 inline int round_up(int a, int b) { return (a + b - 1) / b * b; }
@@ -203,9 +208,6 @@ inline void wino_outputs(const Map& y, const Map* plus, int r, int t0, int T, co
 // tiles, chosen from their largest value: no calibration and nothing out of range. Weights per group: [36] of [scales] [c / 4] [outputs] [4 inputs].
 // Batches of 5 tiles instead of 10 stream the weights twice as often, but leave more of them in L2: 3 % of a network faster with 4 threads.
 // at: only these tiles, count of them, numbered row by row from tile row r0 on, ascending.
-#ifndef RPY_DOT_TILES
-#define RPY_DOT_TILES 5
-#endif
 constexpr int kDotTiles = RPY_DOT_TILES;                    // tiles in a batch, by the kind of products
 inline size_t wino_scratch(int c, bool dot) {
     const size_t K = size_t(round_up(c, 8)), most = dot ? kDotTiles : kTiles;
@@ -219,11 +221,11 @@ inline void conv_wino(const Map& x, const Map& y, const f16* w, const f16* bias,
     struct Run { int r, t0, n; };                            // neighbours in a row
     auto batch = [&](const Run* runs, int T, bool start) {
         for (int i = 0, t = 0; t < T; t += runs[i++].n) wino_inputs(x, runs[i].r, runs[i].t0, runs[i].n, start, X + size_t(t) * K, size_t(T) * K, carry);
-        if constexpr (kDots) if (dot) rpy_wino_quantize(X, Q, size_t(T * K / 8), 36, scales);
+        if (dot) rpy_wino_quantize(X, Q, size_t(T * K / 8), 36, scales);
         for (int g = 0, n; g < O; g += n) {
             n = O - g <= 8 ? 8 : 16;
-            if constexpr (kDots) if (dot) rpy_wino_dot_table[n == 8][T - 1](Q, w + size_t(36) * (K / 2 + 1) * g, Y, size_t(K), size_t(T) * K, 36, scales, size_t(T * n) * 2);
-            if (!kDots || !dot) rpy_wino_mul_table[n == 8][T - 1](X, w + size_t(36) * K * g, Y, size_t(K) * kSize, size_t(T) * K * kSize, 36);
+            if (dot) rpy_wino_dot_table[n == 8][T - 1](Q, w + size_t(36) * (K / 2 + 1) * g, Y, size_t(K), size_t(T) * K, 36, scales, size_t(T * n) * kSize);
+            else rpy_wino_mul_table[n == 8][T - 1](X, w + size_t(36) * K * g, Y, size_t(K) * kSize, size_t(T) * K * kSize, 36);
             for (int i = 0, t = 0; t < T; t += runs[i++].n) wino_outputs(y, plus, runs[i].r, runs[i].t0, runs[i].n, Y + t * n, size_t(T * n), bias, act, g, n, edge);
         }
     };
@@ -242,6 +244,7 @@ inline void conv_wino(const Map& x, const Map& y, const f16* w, const f16* bias,
         batch(runs, T, true);
         }
 }
+#ifdef __aarch64__
 // One frequency of a group of n outputs with k inputs, w(output, input). Sums beyond +-2^17 come out wrong by up to a half, because their high part
 // gets another exponent. Inputs that all have the largest value and the sign of their weight would reach 2^18, but the largest sum of two networks on
 // pictures and noise is 0.75 * 2^17, and the weights gain a bit.
@@ -256,7 +259,6 @@ template <class W> void pack_wino_dot(f16* d, int n, int k, W&& w) {
     }
 }
 
-#ifdef __aarch64__
 // ---- 8-bit integer convolutions: an fp16 input is quantized per channel right before use ----
 // Maps that only such convolutions read, and only convolutions write, are kept in 8 bits.
 struct DotShape {
@@ -516,6 +518,85 @@ template <class W> void pack_group(char* d, int n, int k, bool low, const DotOut
             sum -= uint64_t(int64_t(q) * zero[i]);
         }
         first[o] = int32_t(uint32_t(sum));
+    }
+}
+#else
+// ---- products of 16-bit integers ----
+// Inputs are scaled to +-kInput by the largest one around, weights as finely as the sums of 32 bits allow whatever the inputs are: 11 to 15 bits
+// each. That needs no sample pictures, and pmaddwd does twice as many products as floats. scale: of the sums, for inputs of +-1.
+constexpr int kInput = 8191;
+template <class W> float pair_unit(int k, W&& w) {      // of one output with k inputs
+    double sum = 0, most = 0;
+    for (int i = 0; i < k; i++) sum += std::fabs(double(w(i))), most = std::max(most, std::fabs(double(w(i))));
+    return float(std::max({most / 32767, sum / (2147483647. / kInput - k), 1e-30}));     // rounding adds up to k / 2
+}
+// One frequency of a group of n outputs with k inputs, w(output, input): [scales][k / 2][outputs][2 inputs]
+template <class W> void pack_wino_dot(f16* d, int n, int k, W&& w) {
+    int16_t* const q = reinterpret_cast<int16_t*>(d + n);
+    for (int o = 0; o < n; o++) {
+        d[o] = pair_unit(k, [&](int i) { return w(o, i); });
+        for (int i = 0; i < k; i++) q[(i / 2 * n + o) * 2 + i % 2] = int16_t(std::lrint(double(w(o, i)) / double(d[o])));
+    }
+}
+// A group of n outputs, weight(output, input) for k inputs: [biases][scales][k / 2][outputs][2 inputs]
+inline size_t pairs_size(int k, int n) { return size_t(n) * size_t(2 + k / 2); }
+template <class W, class B> void pack_pairs(f16* d, int n, int k, W&& weight, B&& bias) {
+    for (int o = 0; o < n; o++) d[o] = f16(bias(o));
+    pack_wino_dot(d + n, n, k, weight);
+}
+using PairFn = void (*)(const int16_t* const* rows, size_t ks, size_t k8, const f16* w, f16* out, size_t os_bytes, f16 floor, f16 unit);
+extern "C" const PairFn rpy_pairs_table[6][kRun];      // [none, SiLU, ReLU] x [16 outputs, 8 outputs], [pixels - 1]
+extern "C" f16 rpy_largest(const f16* x, size_t pixels, size_t vectors, size_t step);       // absolute value
+extern "C" void rpy_to_pairs(const f16* x, int16_t* q, size_t pixels, size_t vectors, size_t step, f16 scale);
+
+// Output pixels [n0, n1) as in conv_direct. buf: 1 x 1 convolutions take the pixels of a block, others all rows they read.
+inline size_t pairs_scratch(int c, int w, int k, int rows) { return size_t(round_up(c, 8)) * (k == 1 ? 128 : size_t(rows + 1) * size_t(w) + 1) / 2 + 64; }
+inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1, f16* buf) {
+    const int ks = k * k, K = round_up(x.c, 8), O = round_up(y.c, 8), fresh = (k == 1 ? 1 : s * s) * K * 2;
+    const int NB = std::max(kRun, std::min(126, 16384 / fresh) / kRun * kRun);
+    int16_t* const q = reinterpret_cast<int16_t*>(buf);
+    const int16_t* rows[128 * 9];
+    const size_t row = size_t(x.w) * size_t(K);
+    int first = 0, end = 0;
+    float unit = 0;
+    const int16_t* zero = nullptr;
+    auto scale = [&](float top) { top = std::max(top, 1e-20f), unit = top / kInput; return kInput / top; };
+    if (k > 1) {
+        first = std::max(0, n0 / y.w * s - pad), end = std::min(x.h, (n1 - 1) / y.w * s - pad + k);
+        float top = 0;
+        for (int r = first; r < end; r++) top = std::max(top, rpy_largest(x.row(r), size_t(x.w), size_t(K / 8), size_t(x.cs)));
+        const float f = scale(top);
+        for (int r = first; r < end; r++) rpy_to_pairs(x.row(r), q + size_t(r - first) * row, size_t(x.w), size_t(K / 8), size_t(x.cs), f);
+        int16_t* const z = q + size_t(end - first) * row;
+        memset(z, 0, size_t(K) * 2), zero = z;
+    }
+    for (int b = n0; b < n1; b += NB) {
+        const int e = std::min(n1, b + NB);
+        if (k == 1) {
+            const f16* const p = x.p + size_t(b) * x.cs;
+            rpy_to_pairs(p, q, size_t(e - b), size_t(K / 8), size_t(x.cs), scale(rpy_largest(p, size_t(e - b), size_t(K / 8), size_t(x.cs))));
+        }
+        const int16_t** r = rows;
+        for (int g = b; g < e; g += kRun)
+            for (int t = 0, T = std::min(kRun, e - g); t < T; t++) {
+                if (k == 1) { *r++ = q + size_t(g + t - b) * K; if (t + 1 == T) break; continue; }
+                const int oy = (g + t) / y.w * s - pad, ox = (g + t) % y.w * s - pad;
+                for (int i = 0; i < ks; i++) {
+                    const int iy = oy + i / k, ix = ox + i % k;
+                    r[i * T + t] = iy >= 0 && iy < x.h && ix >= 0 && ix < x.w ? q + size_t(iy - first) * row + size_t(ix) * K : zero;
+                }
+                if (t + 1 == T) r += ks * T;
+            }
+        const f16* wg = w;
+        for (int o = 0, n; o < O; o += n) {
+            n = O - o <= 8 ? 8 : 16, r = rows;
+            for (int g = b; g < e; g += kRun) {
+                const int T = std::min(kRun, e - g);
+                rpy_pairs_table[act * 2 + (n == 8)][T - 1](r, size_t(ks), size_t(K / 8), wg, y.p + size_t(g) * y.cs + o, size_t(y.cs) * kSize, act.floor, unit);
+                r += ks * T;
+            }
+            wg += pairs_size(ks * K, n);
+        }
     }
 }
 #endif

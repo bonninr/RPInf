@@ -15,7 +15,7 @@ int main() {
     const FlushSubnormals zero;
     std::mt19937 rng(1);
     std::uniform_real_distribution<float> d(-1, 1);
-    printf("%-32s %9s %9s\n", "layer, SiLU behind it", "ms", "GMAC/s");
+    printf("%-32s %9s %9s %9s\n", "layer, SiLU behind it", "float ms", "16 bit ms", "faster");
     for (auto [c, o, h, k, s, dw] : {std::tuple{64, 64, 80, 1, 1, false}, {128, 128, 40, 1, 1, false}, {256, 256, 20, 1, 1, false}, {64, 128, 80, 3, 2, false}, {32, 32, 80, 3, 1, false},
                                      {64, 64, 80, 3, 1, false}, {128, 128, 40, 3, 1, false}, {128, 128, 40, 3, 1, true}, {128, 128, 40, 5, 1, true}}) {
         const int out = (h + s - 1) / s, k2 = k * k;
@@ -26,16 +26,27 @@ int main() {
         f16 *const w = aligned(wv, weights), *const b = aligned(bv, size_t(o)), *const buf = aligned(sv, wino_scratch(c, false));
         for (int i = 0; i < h * h * c; i++) x.p[i] = f16(d(rng));
         for (size_t i = 0; i < weights; i++) w[i] = f16(d(rng) / 16);
-        double best = 1e9;
-        for (int r = 0; r < 40; r++) {
+        std::vector<f16> pv, qv;
+        f16 *const pairs = aligned(pv, weights), *const store = aligned(qv, wino_scratch(c, true) + pairs_scratch(c, h, k, 12));
+        for (int g = 0; g < o && !dw; g += 16) {
+            auto weight = [](int q, int i) { return float((q * 31 + i * 17) % 64 - 32) / 512; };
+            if (wino) for (int f = 0; f < 36; f++) pack_wino_dot(pairs + size_t(36) * (c / 2 + 1) * g + size_t(f) * (c / 2 + 1) * 16, 16, c, weight);
+            else pack_pairs(pairs + size_t(g) * (2 + k2 * c / 2), 16, k2 * c, weight, [](int) { return 0; });
+        }
+        double times[2] = {1e9, 1e9};
+        for (int r = 0; r < 80; r++) {
+            const bool two = r % 2;
+            double& best = times[two];
+            if (dw && two) continue;
             const auto t = std::chrono::steady_clock::now();
             if (dw) depthwise(x, y, k, s, w, SILU, 0, out);
-            else if (wino) conv_wino(x, y, w, b, nullptr, SILU, 0, out / 4, buf);
-            else conv_direct(x, y, k, s, k / 2, w, SILU, 0, out * out);
+            else if (wino) conv_wino(x, y, two ? pairs : w, b, nullptr, SILU, 0, out / 4, two ? store : buf, two);
+            else for (int a = 0; a < out; a += 4) two ? conv_pairs(x, y, k, s, k / 2, pairs, SILU, a * out, (a + 4) * out, store) : conv_direct(x, y, k, s, k / 2, w, SILU, a * out, (a + 4) * out);
             best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
         }
         char name[64];
         snprintf(name, sizeof name, "%s%dx%d s%d %d->%d %dx%d", dw ? "depthwise " : "", k, k, s, c, o, h, h);
-        printf("%-32s %9.3f %9.1f\n", name, best * 1e3, double(out) * out * o * (dw ? 1 : c) * k2 / best / 1e9);
+        printf("%-32s %9.3f", name, times[0] * 1e3);
+        dw ? printf("\n") : printf(" %9.3f %8.2fx\n", times[1] * 1e3, times[0] / times[1]);
     }
 }
