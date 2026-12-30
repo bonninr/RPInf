@@ -35,21 +35,16 @@ jobs:
           exit ${bad:-0}
       - name: Test of the machine code
         run: |
-          cat > build/try.sh <<'S'
-          n=$1; shift; "$@" -std=c++20 -mavx2 -mfma -Isrc -O3 -c src/x86.cpp -o build/x-$n.o && g++ -std=c++20 -mavx2 -mfma -Isrc -O3 build/x-$n.o tests/bench_float.cpp -o build/try-$n
-          objdump -d --no-show-raw-insn -C build/x-$n.o > build/x-$n.s
-          S
-          printf '%s\n' "plain g++" "barrier g++ -DRPY_BARRIER" "slp g++ -fno-tree-slp-vectorize" "novec g++ -fno-tree-vectorize" "nodist g++ -fno-tree-loop-distribute-patterns" "clang clang++" "gcc14 g++-14" | xargs -P4 -L1 bash build/try.sh || true
-          cat > build/count.py <<'P'
-          import glob, re        # the inner loops may not store their sums
-          for name in sorted(glob.glob("build/x-*.s")):
-              for f in re.split(r"\n\n", open(name).read()):
-                  if re.search(r"pairs_block<6, 2, 0, false, 0, 6>|pairs_block<6, 2, 1, true, 0, 6>|wino_block<6, 2>", f.split("\n")[0]):
-                      l = f.split("\n"); at = [i for i, x in enumerate(l) if "vpmaddwd" in x or "vfmadd" in x][:12]
-                      if at: print(name, re.search(r"\w+<.*?>", l[0][20:].replace("(anonymous namespace)", "")).group(), "stores:", sum("mm" in x and x.rstrip().endswith(")") for x in l[at[0]:at[-1]]))
+          g++ -std=c++20 -mavx2 -mfma -Isrc -O3 -c src/x86.cpp -o build/x.o && objdump -d --no-show-raw-insn -C build/x.o > build/x.s
+          python3 - <<'P'
+          import re, sys        # the inner loops may not store their sums
+          bad = seen = 0
+          for f in re.split(r"\n\n", open("build/x.s").read()):
+              if re.search(r"pairs_block<\d+, 2, \d, \w+, 0, 6>|wino_block<6, 2>", f.split("\n")[0]):
+                  l = f.split("\n"); at = [i for i, x in enumerate(l) if "vpmaddwd" in x or "vfmadd" in x][:12]
+                  if at: seen += 1; bad += any("mm" in x and x.rstrip().endswith(")") for x in l[at[0]:at[-1]])
+          print(seen, "inner loops,", bad, "with stores"); sys.exit(bad > 0 or seen < 4)
           P
-          python3 build/count.py
-          for f in build/try-*; do echo "$f"; taskset -c 0 $f | grep "3x3 s1" | grep -v depth; done
       - name: Speed on one core
         run: |
           python3 -m venv /tmp/v && /tmp/v/bin/pip install -q onnx onnxruntime

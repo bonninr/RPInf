@@ -8,7 +8,7 @@
 namespace rpy {
 namespace {
 #define RPY_IN inline __attribute__((always_inline))
-#define RPY_IN_LAMBDA __attribute__((always_inline))   // everywhere: put in later, a lambda makes GCC keep the sums it uses in memory
+#define RPY_IN_LAMBDA __attribute__((always_inline))
 RPY_IN V load(const f16* p) { return vld1q_f16(p); }
 RPY_IN V fma(V a, V b, V c) { return vfmaq_f16(c, a, b); }        // a b + c
 RPY_IN V fnma(V a, V b, V c) { return vfmsq_f16(c, a, b); }      // c - a b
@@ -79,8 +79,7 @@ template <int T, int N> void wino_mul(const f16* x, const f16* w, f16* y, size_t
 }
 
 // ---- products of 16-bit integers, see src/nhwc.h ----
-// Pixels F to F + M of T: y = act(sums of products scale unit + bias). A function of its own for all layers: put into the loop over the frequencies
-// of Winograd tiles, GCC kept the sums in memory.
+// Pixels F to F + M of T: y = act(sums of products scale unit + bias).
 template <int T, int N, int A, bool B, int F, int M> __attribute__((noinline)) void pairs_block(const int16_t* const* rows, size_t ks, size_t k, const int16_t* q, const f16* scale, const f16* bias, f16* out, size_t step, f16 floor, f16 unit) {
     Sums sum[M][N];
     times<M>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = no_sums(); }); });
@@ -91,9 +90,7 @@ template <int T, int N, int A, bool B, int F, int M> __attribute__((noinline)) v
             times<M>([&](auto t) RPY_IN_LAMBDA { const Sums x = two_values(p[t] + c); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = add_products(sum[t][j], x, q + 16 * j); }); });
     }
     times<M>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA {
-#ifdef RPY_BARRIER
-        in_register(sum[t][j]);
-#endif
+        in_register(sum[t][j]);         // else GCC 13 and 14 store every sum in every step where no activation follows
         const V s = vmulq_f16(load(scale + 8 * j), all(unit)), v = as_floats(sum[t][j]);
         vst1q_f16(reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + (F + t) * step) + 8 * j, B ? activate<A>(fma(v, s, load(bias + 8 * j)), all(floor)) : vmulq_f16(v, s));
     }); });
