@@ -17,6 +17,8 @@ threshold 0.25, overlapping boxes removed, everything computed on demand.
 | YOLO9-t | boxes | 640 px | 17.8 ms | 12.6 ms | **11.0 ms** |
 | YOLO9-t | boxes | 1088x608 | 30.0 ms | 21.5 ms | **18.8 ms** |
 | YOLO26n | boxes | 640 px | 20.5 ms | 13.0 ms | **11.5 ms** |
+| LibreYOLO26n | boxes | 640 px | 30.7 ms | **21.1 ms** | |
+| LibreYOLO26s | boxes | 640 px | 101.9 ms | **68.8 ms** | |
 | YOLO26n-seg | boxes, masks | 640 px | 27.2 ms | **18.5 ms** | |
 | YOLO26n-pose | boxes, 17 body points | 640 px | 19.8 ms | **12.0 ms** | |
 | YOLOX-n | boxes | 416 px | 4.7 ms | **3.4 ms** | |
@@ -40,6 +42,8 @@ Accuracy on the Pi, against the original network in ONNX Runtime with fp32 on th
 |---|---|---|---|---|
 | YOLO9-t | box mAP | 41.38 | 41.50 | 41.37 |
 | YOLO26n | box mAP | 45.37 | 45.30 | 44.95 |
+| LibreYOLO26n | box mAP | 45.89 | 45.66 | 45.54 |
+| LibreYOLO26s | box mAP | 54.34 | 54.24 | 53.62 |
 | YOLO26n-seg | box mAP | 44.29 | 44.22 | 43.83 |
 | YOLO26n-pose | keypoint AP | 56.92 | 56.94 | 56.38 |
 | YOLOX-n | box mAP | 29.30 | 29.49 | 29.14 |
@@ -56,7 +60,8 @@ Accuracy on the Pi, against the original network in ONNX Runtime with fp32 on th
 | MobileNetV4-medium | same best class | | 98.4 % | 97.0 % |
 | CS3Darknet-focus-m | same best class | | 98.6 % | 92.2 % |
 
-All weights are third-party ones; those of YOLO26 were used for these measurements only.
+All weights are third-party ones; those of YOLO26 were used for these measurements only. LibreYOLO26 has trained weights under Apache-2.0;
+`LibreYOLO("LibreYOLO26n.pt").export(format="onnx")` writes the file for `rpinf.load()`. Its sizes n and s for boxes were measured here, times from Python.
 
 ## From Python
 
@@ -202,7 +207,7 @@ The converter reads from the graph what each output means and prints it. It need
 
 | Task | Networks run here | Command | Call | Result |
 |---|---|---|---|---|
-| Boxes | YOLO9, YOLO26, YOLOX, RF-DETR, D-FINE | `convert.py yolox.onnx out.rpy` | `detect()` | `x0 y0 x1 y1 score cls` |
+| Boxes | YOLO9, YOLO26, LibreYOLO26, YOLOX, RF-DETR, D-FINE | `convert.py yolox.onnx out.rpy` | `detect()` | `x0 y0 x1 y1 score cls` |
 | Boxes and masks | YOLO26-seg | `convert.py seg.onnx out.rpy` | `detect()`, `mask(i)` | cells of the prototype map |
 | Boxes and body points | YOLO26-pose, YOLOX-Pose | `convert.py pose.onnx out.rpy` | `detect()`, `keypoints(i)` | `points()` times `x y score` |
 | Turned boxes | YOLO26-obb, untrained | `convert.py obb.onnx out.rpy` | `detect()` | `angle` of a detection, radians, clockwise around its centre |
