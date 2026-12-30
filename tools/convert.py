@@ -442,7 +442,7 @@ def convert(path, width=None, height=None, nms=None, colours=None, mean=None, st
     def attention(n, x):
         """[q, k, v] per head -> v @ softmax(q^T k * scale)^T, plus v itself as a feature map."""
         _, heads, d, _ = const[n.input[1]]
-        heads, part = int(heads), {}
+        heads, d, part = int(heads), int(d) if d > 0 else x.c // int(heads), {}
         assert heads * d == x.c
         for j in users[n.output[0]]:
             m = g.node[j]
@@ -471,6 +471,8 @@ def convert(path, width=None, height=None, nms=None, colours=None, mean=None, st
         dv, scale = int(d) - 2 * kd, float(const[mul.input[1]])
         y = val[only(prod.output[0], "Reshape").output[0]] = T(heads * dv, x.h, x.w)
         ops.append([ATTENTION, x, None, y, heads, kd, 0, 0, 0, struct.unpack("<I", struct.pack("<f", scale))[0]])
+        if len(users[v]) == 1:          # the product alone wants the values
+            return
         vmap = val[only(v, "Reshape").output[0]] = T(heads * dv, x.h, x.w)
         for h in range(heads):
             ops.append([COPY, T(dv, x.h, x.w, x, h * int(d) + 2 * kd), None, T(dv, x.h, x.w, vmap, h * dv)])
