@@ -1,6 +1,6 @@
 // Layers of transformer networks in the engine: what a model says about them, how they are cut into stripes and what those read.
 // The model file describes them in tools/detr.py and tools/dfine.py.
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 #include "tokens.h"
 
 #include <algorithm>

@@ -11,14 +11,14 @@
 #include "neon.h"
 
 namespace rpy {
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 constexpr int kRun = 8, kTiles = 10;                     // pixels of a product, tiles in a batch
 #else
 constexpr int kRun = 6, kTiles = 12;
 #endif
 constexpr size_t kSize = sizeof(f16);
 #ifndef RPY_DOT_TILES
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 #define RPY_DOT_TILES 5
 #else
 #define RPY_DOT_TILES 12
@@ -254,7 +254,7 @@ struct RgbRows {    // of an image of interleaved bytes
         for (int i = 0; i < n; i++) to[i] = int8_t(p[i] ^ 128);
     }
 };
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 // One frequency of a group of n outputs with k inputs, w(output, input). Sums beyond +-2^17 come out wrong by up to a half, because their high part
 // gets another exponent. Inputs that all have the largest value and the sign of their weight would reach 2^18, but the largest sum of two networks on
 // pictures and noise is 0.75 * 2^17, and the weights gain a bit.
@@ -524,6 +524,11 @@ template <class W> void pack_group(char* d, int n, int k, bool low, const DotOut
 // Inputs are scaled to +-kInput by the largest one around, weights as finely as the sums of 32 bits allow whatever the inputs are: 11 to 15 bits
 // each. That needs no sample pictures, and pmaddwd does twice as many products as floats. scale: of the sums, for inputs of +-1.
 constexpr int kInput = 8191;
+#ifdef __aarch64__
+constexpr bool kPairs = false;                          // but the Cortex-A72 does as many products of floats: only the first layer, which has bytes, comes here
+#else
+constexpr bool kPairs = true;
+#endif
 template <class W> float pair_unit(int k, W&& w) {      // of one output with k inputs
     double sum = 0, most = 0;
     for (int i = 0; i < k; i++) sum += std::fabs(double(w(i))), most = std::max(most, std::fabs(double(w(i))));

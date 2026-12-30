@@ -92,7 +92,7 @@ void Engine::exec_some(const Task& t) const {
         for (int i = 0, n = runs(t.op, r, list); i < n; i++) {
             const int x0 = list[2 * i], x1 = list[2 * i + 1], p0 = r * y.w + x0, p1 = r * y.w + x1;
             if (o.type == DWCONV) depthwise(x, y, int(o.k), 1, w, act, r, r + 1, x0, x1);
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             else if (o.quant != ~0u) conv_dot1(x, y, w, act, p0, p1, scratch(dot1_scratch()));
 #else
             else if (pairs_[size_t(t.op)]) conv_pairs(x, y, 1, 1, 0, w, act, p0, p1, scratch(pairs_scratch(x.c, x.w, 1, 1)));

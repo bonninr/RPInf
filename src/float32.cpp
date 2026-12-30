@@ -1,6 +1,6 @@
-// The kernels of kernels/neon.py for x86 with AVX2 and FMA or with SSE4.1, behind the same interface: see src/nhwc.h and src/layers.h. Built from the same formulas;
-// 16 registers instead of 32 make the blocks smaller: 6 pixels or tiles of 16 outputs with AVX2, 3 with SSE, are 12 sums.
-#ifndef __aarch64__
+// The kernels of kernels/neon.py for processors without arithmetic on 16-bit floats, behind the same interface: see src/nhwc.h and src/layers.h. Built from the
+// same formulas. 6 pixels or tiles of 16 outputs with AVX2 or NEON, 3 with SSE, are 12 sums: x86 has 16 registers instead of 32.
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 #include <utility>
 
 #include "layers.h"
@@ -13,7 +13,7 @@ RPY_IN V load(const f16* p) { return vld1q_f16(p); }
 RPY_IN V fma(V a, V b, V c) { return vfmaq_f16(c, a, b); }        // a b + c
 RPY_IN V fnma(V a, V b, V c) { return vfmsq_f16(c, a, b); }      // c - a b
 RPY_IN V all(float v) { return vdupq_n_f16(v); }
-#ifdef __AVX2__
+#if defined __AVX2__ || defined __aarch64__
 constexpr int kSums = 12, kPixels = 8;          // vectors of 8 sums in a block of products; pixels at once of a depthwise layer
 #else
 constexpr int kSums = 6, kPixels = 4;
@@ -87,7 +87,7 @@ template <int T, int N, int A, bool B, int F, int M> __attribute__((noinline)) v
         const int16_t* p[M];
         times<M>([&](auto t) RPY_IN_LAMBDA { p[t] = rows[s * T + F + t]; });
         for (size_t c = 0; c < k; c += 2, q += 16 * N)
-            times<M>([&](auto t) RPY_IN_LAMBDA { const Sums x = two_values(p[t] + c); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = add_products(sum[t][j], x, q + 16 * j); }); });
+            times<M>([&](auto t) RPY_IN_LAMBDA { const Two x = two_values(p[t] + c); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = add_products(sum[t][j], x, q + 16 * j); }); });
     }
     times<M>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA {
         in_register(sum[t][j]);         // else GCC 13 and 14 store every sum in every step where no activation follows

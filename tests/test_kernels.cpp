@@ -76,7 +76,7 @@ int main() {
             const int n = oh * ow, m = n * 2 / 5;
             for (auto [a, b] : {std::pair{0, m}, {m, n}}) conv_direct(x, y, q.k, q.s, pad, w0, limited(q.act), a, b);
         }
-#ifndef __aarch64__
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         double apart = 0;           // the same layer with products of 16-bit integers
         if (wino || q.kind == DIRECT) {
             std::vector<f16> v2, y2, s2;
@@ -188,7 +188,7 @@ int main() {
     double worst = 0;
     const Silu silu;
     for (int i = 0; i < 65536; i++) {
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         const V v = vreinterpretq_f16_u16(vdupq_n_u16(uint16_t(i)));
 #else
         const int e = i >> 10 & 31, m = i & 1023;

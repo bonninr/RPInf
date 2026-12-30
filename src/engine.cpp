@@ -36,7 +36,7 @@ constexpr double kG[6][3] = {{1 / (kA * kB), 0, 0}, {nA, 0.75 * nA, kA * nA}, {n
 Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, bool keep) : keep_(keep), pool_(threads) {
     std::vector<float> w = read(path);
     if (std::any_of(ops_.begin(), ops_.end(), is_wide)) throw std::runtime_error("this file has its weights in fp32: it is only a reference for tests/precision.cpp");
-#ifndef __aarch64__
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     for (auto& o : ops_) if (!is_token(o) && o.in0) o.quant = ~0u;    // files with 8-bit forms have the exact weights too, and products of 16-bit integers need no other form
 #endif
     prepare_attention();
@@ -44,7 +44,7 @@ Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, boo
     if (stream) join();
     if (!keep) narrow(w);
     defer(lazy);
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     // Networks with 8-bit layers use 8-bit products in Winograd layers too. Not to tell a thousand classes apart: these need more exact sums.
     const bool coarse = std::any_of(ops_.begin(), ops_.end(), [](const Op& o) { return is_dot(o) && o.in0; }) &&
                         std::none_of(outs_.begin(), outs_.end(), [](const Output& o) { return o.role == SCORES; });
@@ -52,8 +52,8 @@ Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, boo
 #else
     for (auto& o : ops_) {
         const int c = round_up(int(t_[o.in0].c), 8), n = round_up(int(t_[o.out].c), 8);
-        wino_dot_.push_back(is_wino(o) && wide(c, n));
-        pairs_.push_back(o.type == CONV && !is_wino(o) && !is_dot(o) && !o.extra && (o.k == 1 || o.k == 3) && c >= 16 && n >= 24);
+        wino_dot_.push_back(kPairs && is_wino(o) && wide(c, n));
+        pairs_.push_back(kPairs && o.type == CONV && !is_wino(o) && !is_dot(o) && !o.extra && (o.k == 1 || o.k == 3) && c >= 16 && n >= 24);
     }
 #endif
     find_gates();
@@ -85,7 +85,7 @@ Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, boo
     }
     for (size_t i = 0; i < ops_.size(); i++) {
         is_token(ops_[i]) ? pack_token(i, w.data()) : is_dot(ops_[i]) ? pack_dot(i, w.data()) : pack(i, w.data());
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         const Tensor& y = t_[ops_[i].out];
         if (const auto& s = scales_[y.buf]; !s.empty() && is_wino(ops_[i]))
             pack_scales(&s[y.c0], &s[bufs_[y.buf].c + y.c0], int(y.c), w_ + w_off_[i] + wino_weights(i) + round_up(int(y.c), 8));
@@ -186,7 +186,7 @@ Map Engine::rows(uint32_t t, int first) const {
     return m;
 }
 
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 // The values are laid out as tools/convert.py stores them.
 void Engine::pack_dot(size_t i, const float* values) {
     const Op& o = ops_[i];
@@ -269,7 +269,7 @@ void Engine::pack(size_t i, const float* values) {
         };
         for (int g = 0, m; g < O; g += m) {
             m = O - g <= 8 ? 8 : 16;
-#ifndef __aarch64__
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             if (pairs_[i]) {
                 pack_pairs(d, m, kk * K, [&](int q, int j) { return g + q < n && j % K < c ? w[(size_t(g + q) * size_t(c) + size_t(j % K)) * size_t(kk) + size_t(j / K)] : 0.f; }, [&](int q) { return g + q < n ? b[g + q] : 0.f; });
                 d += pairs_size(kk * K, m);
@@ -539,7 +539,7 @@ void Engine::compute(const Task& t, const Map& y) const {
     case CONV:
         if (is_dot(o)) {
             const int k = int(o.k), s = int(o.s);
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             if (o.in0 == 0)
 #endif
             {
@@ -547,7 +547,7 @@ void Engine::compute(const Task& t, const Map& y) const {
                 if (from_picture_ && direct_) in_.start(rows);
                 conv_dot_rgb([&, whole = RgbRows{direct_ ? image_.data() : seen_.data(), x.w}](int r, int8_t* to) { from_picture_ && direct_ ? in_.row(r, to, rows) : whole(r, to); }, x.h, x.w, y, k, s, w, act, r0, r1, scratch(dot_rgb_scratch(x.w, k)), o.border);
             }
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             else if (o.extra == UPSAMPLED) conv_dot_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(dot_upsample_scratch(x.c, int(t_[o.in1].c), y.w)));
             else if (k == 1) conv_dot1(x, y, w, act, r0 * y.w, r1 * y.w, scratch(dot1_scratch()));
             else conv_dot3(x, y, s, w, act, r0, r1, scratch(dot3_scratch(x.c, x.w)), o.extra == POOLED);
@@ -557,13 +557,13 @@ void Engine::compute(const Task& t, const Map& y) const {
             const f16* b = w + wino_weights(size_t(t.op));
             const Map z = o.extra == RESIDUAL ? rows(o.in1, r0) : Map{};
             const Map* plus = o.extra == RESIDUAL ? &z : nullptr;
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             if (y.bytes) conv_wino_bytes(x, y, w, b, plus, act, r0 / 4, (r1 + 3) / 4, b + round_up(y.c, 8), scratch(wino_bytes_scratch(x.c, y, dot)), dot);
             else
 #endif
             conv_wino(x, y, w, b, plus, act, r0 / 4, (r1 + 3) / 4, scratch(wino_scratch(x.c, dot)), dot);
         } else if (o.extra == UPSAMPLED) conv_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(upsample_scratch(y.w, y.c)));
-#ifndef __aarch64__
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         else if (pairs_[size_t(t.op)]) conv_pairs(x, y, int(o.k), int(o.s), int(o.pad), w, act, r0 * y.w, r1 * y.w, scratch(pairs_scratch(x.c, x.w, int(o.k), (r1 - r0 - 1) * int(o.s) + int(o.k))));
 #endif
         else if (t.c1) conv_direct(x, {y.p + t.c0, t.c1 - t.c0, 1, 1, y.cs}, 1, 1, 0, w + size_t(t.c0) * size_t(round_up(x.c, 8) + 1), act, 0, 1);

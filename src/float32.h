@@ -1,14 +1,59 @@
-// What src/neon.h has, for x86 with AVX2 and FMA, or with SSE4.1. There is no arithmetic with 16-bit floats, so maps and weights hold 32-bit ones: 8 channels
-// are one register of AVX2 or two of SSE, and maps have the same shape as on Arm. The names of NEON stand for the same operation on 8 values.
+// What src/neon.h has, for processors without arithmetic on 16-bit floats: Arm before version 8.2, such as the Cortex-A72 of the Raspberry Pi 4, and x86 with AVX2 and
+// FMA or with SSE4.1. Maps and weights hold 32-bit floats: 8 channels are one register of AVX2 or two of the others, and maps have the same shape
+// everywhere. The names of NEON stand for the same operation on 8 values.
 #pragma once
+#ifdef __aarch64__
+#include <arm_neon.h>
+#else
 #include <immintrin.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace rpy {
 using f16 = float;
-#ifdef __AVX2__
+#ifdef __aarch64__
+struct V { float32x4_t l, h; };
+inline V vld1q_f16(const f16* p) { return {vld1q_f32(p), vld1q_f32(p + 4)}; }
+inline void vst1q_f16(f16* p, V v) { vst1q_f32(p, v.l), vst1q_f32(p + 4, v.h); }
+inline V vdupq_n_f16(f16 v) { const float32x4_t a = vdupq_n_f32(v); return {a, a}; }
+inline V vaddq_f16(V a, V b) { return {vaddq_f32(a.l, b.l), vaddq_f32(a.h, b.h)}; }
+inline V vsubq_f16(V a, V b) { return {vsubq_f32(a.l, b.l), vsubq_f32(a.h, b.h)}; }
+inline V vmulq_f16(V a, V b) { return {vmulq_f32(a.l, b.l), vmulq_f32(a.h, b.h)}; }
+inline V vmaxq_f16(V a, V b) { return {vmaxq_f32(a.l, b.l), vmaxq_f32(a.h, b.h)}; }
+inline V vminq_f16(V a, V b) { return {vminq_f32(a.l, b.l), vminq_f32(a.h, b.h)}; }
+inline V vfmaq_f16(V a, V b, V c) { return {vfmaq_f32(a.l, b.l, c.l), vfmaq_f32(a.h, b.h, c.h)}; }
+inline V vfmsq_f16(V a, V b, V c) { return {vfmsq_f32(a.l, b.l, c.l), vfmsq_f32(a.h, b.h, c.h)}; }
+inline V vabsq_f16(V a) { return {vabsq_f32(a.l), vabsq_f32(a.h)}; }
+inline V vrndnq_f16(V a) { return {vrndnq_f32(a.l), vrndnq_f32(a.h)}; }
+inline V two_to(V n) {
+    auto f = [](float32x4_t v) { return vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(v), vdupq_n_s32(127)), 23)); };
+    return {f(n.l), f(n.h)};
+}
+// a / b for b from 1 to 2^126, by two steps of Newton: a division takes the Cortex-A72 10 to 18 cycles per register.
+inline V quotient(V a, V b) {
+    auto f = [](float32x4_t x, float32x4_t y) {
+        float32x4_t r = vrecpeq_f32(y);
+        for (int i = 0; i < 2; i++) r = vmulq_f32(r, vrecpsq_f32(y, r));
+        return vmulq_f32(x, r);
+    };
+    return {f(a.l, b.l), f(a.h, b.h)};
+}
+struct Sums { int32x4_t l, h; };
+inline Sums no_sums() { return {vdupq_n_s32(0), vdupq_n_s32(0)}; }
+inline void in_register(Sums& s) { asm("" : "+w"(s.l), "+w"(s.h)); }
+struct Two { int16x4_t v; };
+inline Two two_values(const int16_t* p) { int32_t v; memcpy(&v, p, 4); return {vreinterpret_s16_s32(vdup_n_s32(v))}; }
+inline Sums add_products(Sums s, Two x, const int16_t* w) {
+    const int16x8_t a = vld1q_s16(w), b = vld1q_s16(w + 8), first = vuzp1q_s16(a, b), second = vuzp2q_s16(a, b);
+    return {vmlal_lane_s16(vmlal_lane_s16(s.l, vget_low_s16(first), x.v, 0), vget_low_s16(second), x.v, 1),
+            vmlal_high_lane_s16(vmlal_high_lane_s16(s.h, first, x.v, 0), second, x.v, 1)};
+}
+inline V as_floats(Sums s) { return {vcvtq_f32_s32(s.l), vcvtq_f32_s32(s.h)}; }
+inline void store_rounded(int16_t* p, V v) { vst1q_s16(p, vqmovn_high_s32(vqmovn_s32(vcvtnq_s32_f32(v.l)), vcvtnq_s32_f32(v.h))); }
+inline bool any_above(V a, f16 limit) { return vmaxvq_f32(vmaxq_f32(a.l, a.h)) > limit; }
+#elif defined __AVX2__
 using V = __m256;
 inline V vld1q_f16(const f16* p) { return _mm256_loadu_ps(p); }
 inline void vst1q_f16(f16* p, V v) { _mm256_storeu_ps(p, v); }
@@ -25,7 +70,7 @@ inline V vabsq_f16(V a) { return _mm256_andnot_ps(_mm256_set1_ps(-0.f), a); }
 inline V vrndnq_f16(V a) { return _mm256_round_ps(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC); }
 inline V two_to(V n) { return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23)); }   // n: whole numbers
 // Sums of products of 16-bit integers: twice as many at once as with floats.
-using Sums = __m256i;
+using Sums = __m256i; using Two = Sums;
 inline Sums no_sums() { return _mm256_setzero_si256(); }
 inline void in_register(Sums& s) { asm("" : "+x"(s)); }
 inline Sums two_values(const int16_t* p) { return _mm256_castps_si256(_mm256_broadcast_ss(reinterpret_cast<const float*>(p))); }    // straight from memory
@@ -52,7 +97,7 @@ inline V two_to(V n) {
     auto f = [](__m128 v) { return _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(_mm_cvtps_epi32(v), _mm_set1_epi32(127)), 23)); };
     return {f(n.l), f(n.h)};
 }
-struct Sums { __m128i l, h; };
+struct Sums { __m128i l, h; }; using Two = Sums;
 inline Sums no_sums() { return {_mm_setzero_si128(), _mm_setzero_si128()}; }
 inline void in_register(Sums& s) { asm("" : "+x"(s.l), "+x"(s.h)); }
 inline Sums two_values(const int16_t* p) { int v; memcpy(&v, p, 4); const __m128i a = _mm_set1_epi32(v); return {a, a}; }      // p may be odd: a pixel has three
@@ -63,10 +108,14 @@ inline Sums add_products(Sums s, Sums x, const int16_t* w) {
 inline V as_floats(Sums s) { return {_mm_cvtepi32_ps(s.l), _mm_cvtepi32_ps(s.h)}; }
 inline void store_rounded(int16_t* p, V v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packs_epi32(_mm_cvtps_epi32(v.l), _mm_cvtps_epi32(v.h))); }
 #endif
-#ifdef __AVX2__
+#ifdef __aarch64__
+#elif defined __AVX2__
 inline bool any_above(V a, f16 limit) { return _mm256_movemask_ps(_mm256_cmp_ps(a, _mm256_set1_ps(limit), _CMP_GT_OQ)); }
 #else
 inline bool any_above(V a, f16 limit) { return _mm_movemask_ps(_mm_cmpgt_ps(_mm_max_ps(a.l, a.h), _mm_set1_ps(limit))); }
+#endif
+#ifndef __aarch64__
+inline V quotient(V a, V b) { return vdivq_f16(a, b); }
 #endif
 using float16x8_t = V;
 inline f16 vmaxvq_f16(V a) { f16 v[8]; vst1q_f16(v, a); for (int i = 1; i < 8; i++) v[0] = v[0] < v[i] ? v[i] : v[0]; return v[0]; }
@@ -75,10 +124,17 @@ inline V vmulq_n_f16(V a, f16 b) { return vmulq_f16(a, vdupq_n_f16(b)); }
 
 // While this object lives, subnormal numbers count as zero on this thread: they would take a hundred times as long.
 class FlushSubnormals {
+#ifdef __aarch64__
+    uint64_t old_;
+public:
+    FlushSubnormals() { asm volatile("mrs %0, fpcr" : "=r"(old_)); asm volatile("msr fpcr, %0" :: "r"(old_ | uint64_t(1) << 24)); }
+    ~FlushSubnormals() { asm volatile("msr fpcr, %0" :: "r"(old_)); }
+#else
     unsigned old_ = _mm_getcsr();
 public:
     FlushSubnormals() { _mm_setcsr(old_ | 0x8040); }
     ~FlushSubnormals() { _mm_setcsr(old_); }
+#endif
     FlushSubnormals(const FlushSubnormals&) = delete;
 };
 
@@ -95,6 +151,6 @@ inline Exp exp_parts(V v) {
 inline V exp_of(V v) { const Exp e = exp_parts(v); return vmulq_f16(e.power, e.rest); }
 // x / (1 + e^-x)
 struct Silu {
-    V operator()(V x) const { const Exp e = exp_parts(vsubq_f16(vdupq_n_f16(0), x)); return vdivq_f16(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
+    V operator()(V x) const { const Exp e = exp_parts(vsubq_f16(vdupq_n_f16(0), x)); return quotient(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
 };
 }  // namespace rpy

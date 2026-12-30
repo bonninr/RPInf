@@ -1,7 +1,7 @@
 // Runs that compute only what changed. The picture is compared with the kept one in blocks of 8 x 8 pixels; every layer computes the tiles
 // of 4 x 4 outputs (4 x 2 on small maps) that see a changed tile of its input. A tile whose new values differ from the kept ones by at most epsilon
 // steps of 8 bits keeps the old ones and counts as unchanged: nothing behind it is computed, and slow changes add up until they pass epsilon.
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 #include <algorithm>
 #include <chrono>
 #include <cstring>

@@ -1,5 +1,5 @@
 name: x86
-# The engine and its kernels for AVX2 and for SSE4.1, on a standard runner: free in a public repository.
+# The engine and its kernels for AVX2, for SSE4.1 and for Arm without fp16 (Raspberry Pi 4), on standard runners: free in a public repository.
 on:
   push:
     branches: [avx2]
@@ -23,7 +23,7 @@ jobs:
           cat > build/one.sh <<'S'
           case $1 in avx2) F="-mavx2 -mfma";; sse) F="-msse4.1";; esac
           case $2 in sanitized) F="$F -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"; t=test_kernels;; *) F="$F -O3"; t=$2;; esac
-          g++ -std=c++20 -Wall -Wextra -Isrc $F src/x86.cpp tests/$t.cpp -o build/$2-$1
+          g++ -std=c++20 -Wall -Wextra -Isrc $F src/float32.cpp tests/$t.cpp -o build/$2-$1
           S
           printf '%s\n' "avx2 sanitized" "sse sanitized" "avx2 test_kernels" "sse test_kernels" "avx2 bench_float" "sse bench_float" | xargs -P4 -L1 bash build/one.sh
       - name: Test
@@ -35,7 +35,7 @@ jobs:
           exit ${bad:-0}
       - name: Test of the machine code
         run: |
-          g++ -std=c++20 -mavx2 -mfma -Isrc -O3 -c src/x86.cpp -o build/x.o && objdump -d --no-show-raw-insn -C build/x.o > build/x.s
+          g++ -std=c++20 -mavx2 -mfma -Isrc -O3 -c src/float32.cpp -o build/x.o && objdump -d --no-show-raw-insn -C build/x.o > build/x.s
           python3 - <<'P'
           import re, sys        # the inner loops may not store their sums
           bad = seen = 0
@@ -53,26 +53,26 @@ jobs:
   engine:
     if: ${{ !github.event.repository.private }}
     name: engine, ${{ matrix.kind }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ startsWith(matrix.kind, 'a72') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        kind: [avx2, sse, avx2 sanitized, sse sanitized]
+        kind: [avx2, sse, a72, avx2 sanitized, sse sanitized, a72 sanitized]
     steps:
       - uses: actions/checkout@v7
       - name: Build
         env:
-          F: "-std=c++20 -Wall -Wextra -pthread -Isrc ${{ startsWith(matrix.kind, 'avx2') && '-mavx2 -mfma' || '-msse4.1' }} ${{ endsWith(matrix.kind, 'sanitized') && '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined' || '-O3' }}"
+          F: "-std=c++20 -Wall -Wextra -pthread -Isrc ${{ startsWith(matrix.kind, 'avx2') && '-mavx2 -mfma' || startsWith(matrix.kind, 'a72') && '-mcpu=cortex-a72' || '-msse4.1' }} ${{ endsWith(matrix.kind, 'sanitized') && '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined' || '-O3' }}"
         run: |
           mkdir -p build
-          printf '%s\n' src/{model,exact,engine,lazy,detect,gate,tokens,x86}.cpp tests/test_{engine,picture,layers}.cpp | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
-          printf '%s\n' engine picture layers | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
+          printf '%s\n' src/{model,exact,engine,lazy,detect,gate,tokens,float32}.cpp tests/test_{engine,picture,layers,kernels}.cpp | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
+          printf '%s\n' engine picture layers kernels | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
       - name: Test
         env:
           UBSAN_OPTIONS: print_stacktrace=1
         run: |
-          printf '%s\n' "test_picture" "test_layers" ${{ endsWith(matrix.kind, 'sanitized') && '"test_engine 40 300 1 0" "test_engine 40 300 1 1000" "test_engine 40 300 1 2000"' || '"test_engine 100 1000 1 0" "test_engine 100 1000 1 1000" "test_engine 100 1000 1 2000"' }} |
+          printf '%s\n' "test_picture" "test_layers" "test_kernels" ${{ endsWith(matrix.kind, 'sanitized') && '"test_engine 40 300 1 0" "test_engine 40 300 1 1000" "test_engine 40 300 1 2000"' || '"test_engine 100 1000 1 0" "test_engine 100 1000 1 1000" "test_engine 100 1000 1 2000"' }} |
             xargs -P4 -I{} sh -c 's=$(date +%s); if build/{} > "build/{}.txt" 2>&1; then r=passed; else r=FAILED; touch build/bad; fi; (echo "{}: $r after $(($(date +%s) - s)) s"; tail -n 14 "build/{}.txt" | cut -c1-700)'
           test ! -e build/bad
   networks:
@@ -100,7 +100,7 @@ jobs:
           lscpu | grep -E "Model name|^CPU\(s\)|Thread|L2|L3"; grep -m1 -owE "avx512f|avx512_vnni|avx_vnni" /proc/cpuinfo | sort -u | xargs
           python3 -m venv /tmp/v && /tmp/v/bin/pip install -q onnx onnxruntime openvino pillow numpy &
           mkdir -p build
-          for k in avx2 sse; do for f in model exact engine lazy detect gate tokens x86; do echo "$k src/$f.cpp"; done; echo "$k tests/run_images.cpp"; done |
+          for k in avx2 sse; do for f in model exact engine lazy detect gate tokens float32; do echo "$k src/$f.cpp"; done; echo "$k tests/run_images.cpp"; done |
             xargs -P4 -L1 sh -c 'case $0 in avx2) F="-mavx2 -mfma";; *) F=-msse4.1;; esac; mkdir -p build/$0; g++ -std=c++20 -O3 -pthread -Isrc $F -c $1 -o build/$0/$(basename $1).o'
           for k in avx2 sse; do g++ -pthread build/$k/*.o -o networks/run_images-$k; done
           wait

@@ -171,18 +171,18 @@ inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Ac
             }
         };
         edge(x0, in0);
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         for (int r = r0; r < r1 && in0 < in1; r++) inside(c, r, in0, in1);
 #endif
         edge(in1, x1);
     }
-#ifndef __aarch64__     // a few pixels of all channels: those of a whole row are a power of two apart and push each other out of the first cache
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC     // a few pixels of all channels: those of a whole row are a power of two apart and push each other out of the first cache
     for (int r = r0; r < r1; r++) for (int a = in0; a < in1; a += 8) for (int c = 0; c < y.c; c += 8) inside(c, r, a, std::min(in1, a + 8));
 #endif
 }
 inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Act act, int r0, int r1) { depthwise(x, y, k, s, w, act, r0, r1, 0, y.w); }
 
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 // Mean of every channel over the whole map.
 inline void mean(const Map& x, const Map& y) {
     const float32x4_t share = vdupq_n_f32(1 / float(x.h * x.w));

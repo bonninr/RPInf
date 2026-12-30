@@ -17,7 +17,7 @@ constexpr uint32_t kNone = ~0u;
 constexpr int kChunk = 16;  // pixels in one piece of work
 constexpr float kLowest = 0.02f;    // the scores of tiles are made for thresholds from here on
 
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 float32x4_t exp4(float32x4_t x) {
     x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87)), vdupq_n_f32(88));
     const float32x4_t n = vrndnq_f32(vmulq_n_f32(x, 1.44269504f)), r = vfmsq_n_f32(vfmsq_n_f32(x, n, 0.693359375f), n, -2.12194440e-4f);
@@ -448,7 +448,7 @@ Mask Engine::mask(size_t i) const {
     m.w = std::max(0, cell(std::ceil(d.x1 / s), p.w) - m.x), m.h = std::max(0, cell(std::ceil(d.y1 / s), p.h) - m.y);
     m.v.resize(size_t(m.w) * m.h + 8);
     for (int y = 0; y < m.h; y++)
-#ifndef __aarch64__
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         for (int x = 0; x < m.w; x++) {
             const f16* const q = pixel(p, (m.y + y) * p.w + m.x + x);
             V sum = vdupq_n_f16(0);
