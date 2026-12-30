@@ -17,6 +17,7 @@ constexpr uint32_t kNone = ~0u;
 constexpr int kChunk = 16;  // pixels in one piece of work
 constexpr float kLowest = 0.02f;    // the scores of tiles are made for thresholds from here on
 
+#ifdef __aarch64__
 float32x4_t exp4(float32x4_t x) {
     x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87)), vdupq_n_f32(88));
     const float32x4_t n = vrndnq_f32(vmulq_n_f32(x, 1.44269504f)), r = vfmsq_n_f32(vfmsq_n_f32(x, n, 0.693359375f), n, -2.12194440e-4f);
@@ -59,11 +60,36 @@ void scan(const Map& m, f16 limit, int p0, int p1, uint8_t* hit) {
     }
 }
 
+#else
+void expect(const f16* s, int bins, float* d) {
+    for (int side = 0; side < 4; side++, s += bins) {
+        const float top = *std::max_element(s, s + bins);
+        float sum = 0, mean = 0;
+        for (int j = 0; j < bins; j++) { const float p = std::exp(s[j] - top); sum += p, mean += p * float(j); }
+        d[side] = mean / sum;
+    }
+}
+void scan(const Map& m, f16 limit, int p0, int p1, uint8_t* hit) {
+    const int last = (m.c - 1) / 8 * 8;
+    for (int p = p0; p < p1; p++) {
+        const f16* const s = pixel(m, p);
+        bool any = false;
+        if (last) {
+            V top = vld1q_f16(s);
+            for (int c = 8; c < last; c += 8) top = vmaxq_f16(top, vld1q_f16(s + c));
+            any = any_above(top, limit);
+        }
+        for (int c = last; c < m.c; c++) any |= s[c] > limit;      // the rest is padding
+        if (any) hit[p] = 1;
+    }
+}
+#endif
+
 // A k x k convolution at n pixels: src holds the k * k input pixels of each. Weights as in conv_direct.
 void conv_pixels(const f16* const (*src)[9], int n, int ks, int K, int O, const f16* w, Act act, f16* out, int cs) {
     const f16* rows[kChunk * 9];
-    const int calls = (n + 7) / 8;
-    int first[kChunk / 8 + 1] = {};
+    const int calls = (n + kRun - 1) / kRun;
+    int first[kChunk / kRun + 2] = {};
     for (int i = 0; i < calls; i++) {  // even split: a call with one or two pixels takes as long as with four
         first[i + 1] = n * (i + 1) / calls;
         const int T = first[i + 1] - first[i];
@@ -72,7 +98,7 @@ void conv_pixels(const f16* const (*src)[9], int n, int ks, int K, int O, const 
     for (int o = 0, m; o < O; o += m, w += size_t(ks * K + 1) * m) {
         m = O - o <= 8 ? 8 : 16;
         for (int i = 0; i < calls; i++)
-            gemm_fn(gemm_kind(act), m == 8, first[i + 1] - first[i])(rows + first[i] * ks, size_t(ks), size_t(K / 8), w, out + first[i] * cs + o, size_t(cs) * 2, act.floor);
+            gemm_fn(gemm_kind(act), m == 8, first[i + 1] - first[i])(rows + first[i] * ks, size_t(ks), size_t(K / 8), w, out + first[i] * cs + o, size_t(cs) * kSize, act.floor);
     }
 }
 
@@ -422,6 +448,14 @@ Mask Engine::mask(size_t i) const {
     m.w = std::max(0, cell(std::ceil(d.x1 / s), p.w) - m.x), m.h = std::max(0, cell(std::ceil(d.y1 / s), p.h) - m.y);
     m.v.resize(size_t(m.w) * m.h + 8);
     for (int y = 0; y < m.h; y++)
+#ifndef __aarch64__
+        for (int x = 0; x < m.w; x++) {
+            const f16* const q = pixel(p, (m.y + y) * p.w + m.x + x);
+            V sum = vdupq_n_f16(0);
+            for (int c = 0; c < p.cs; c += 8) sum = vfmaq_f16(sum, vld1q_f16(q + c), vld1q_f16(k + c));
+            m.v[size_t(y) * m.w + x] = vaddvq_f16(sum);
+        }
+#else
         for (int x = 0; x < m.w; x += 8) {  // 8 products of vectors at a time; what is too much is overwritten by the next row
             V sum[8];
             for (int j = 0; j < 8; j++) {
@@ -432,6 +466,7 @@ Mask Engine::mask(size_t i) const {
             for (int n = 4; n; n /= 2) for (int j = 0; j < n; j++) sum[j] = vpaddq_f16(sum[2 * j], sum[2 * j + 1]);
             vst1q_f16(&m.v[size_t(y) * m.w + x], sum[0]);
         }
+#endif
     m.v.resize(size_t(m.w) * m.h);
     return m;
 }

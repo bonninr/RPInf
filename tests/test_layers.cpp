@@ -38,7 +38,7 @@ struct Guarded {
     char* base;
     size_t size;
     f16* p;
-    explicit Guarded(size_t n, float fill = 77) : size((n * 2 + 16383) / 16384 * 16384 + 16384) {
+    explicit Guarded(size_t n, float fill = 77) : size((n * sizeof(f16) + 16383) / 16384 * 16384 + 16384) {
         base = static_cast<char*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         mprotect(base + size - 16384, 16384, PROT_NONE);
         p = reinterpret_cast<f16*>(base + size - 16384) - n;
@@ -65,7 +65,7 @@ static void random_shapes(int runs) {
         const int x0 = rng() % 3 ? 0 : pick(0, ow - 1), x1 = x0 ? pick(x0 + 1, ow) : ow;
         for (int r = 0, n; r < oh; r += n) {
             n = std::min(oh - r, pick(1, most_rows));
-            for (int j = std::max(0, r * s - pad); j < std::min(h, (r + n - 1) * s - pad + k); j++) memcpy(ring.row(j), x.row(j), (size_t(w) * x.cs - size_t(xp)) * 2);
+            for (int j = std::max(0, r * s - pad); j < std::min(h, (r + n - 1) * s - pad + k); j++) memcpy(ring.row(j), x.row(j), (size_t(w) * x.cs - size_t(xp)) * sizeof(f16));
             depthwise(ring, y, k, s, ws.p, {act, limit}, r, r + n, x0, x1);
         }
         double worst = 0, off = 0;

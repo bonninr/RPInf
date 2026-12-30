@@ -50,7 +50,11 @@ public:
     const std::vector<float>& scales(uint32_t tensor) const { return scales_[t_[tensor].buf]; }  // see scales_
     size_t first(uint32_t tensor) const { return t_[tensor].c0; }  // channel of its buffer
     size_t tasks() const { return tasks_.size(); }
+#ifdef __aarch64__
     const char* arithmetic(size_t op) const { return wino_dot_[op] ? "8-bit Winograd" : is_dot(ops_[op]) || (is_token(ops_[op]) && layout(ops_[op]).products && ops_[op].quant != ~0u) ? "8 bits" : "fp16"; }
+#else
+    const char* arithmetic(size_t op) const { return is_dot(ops_[op]) ? "16 bits" : wino_dot_[op] ? "16-bit Winograd" : pairs_[op] ? "16 bits" : "fp32"; }
+#endif
     bool profile = false;
     // From now on run() computes only what changed since the last run: tiles whose input changed by more than epsilon steps of 8 bits. The
     // results then belong to a mixture of the last pictures. Below 0: everything again. Needs keep, and a network without attention.
@@ -182,7 +186,8 @@ private:
 
     std::vector<uint8_t> image_;
     std::vector<f16> floor_;      // per operation: the smallest output
-    std::vector<bool> wino_dot_;  // per operation: Winograd with products of 8-bit integers
+    std::vector<bool> wino_dot_;  // per operation: Winograd with products of 8-bit integers, on x86 of 16-bit ones
+    std::vector<bool> pairs_;     // per operation: products of 16-bit integers without Winograd, only on x86
     Input in_{0, 0};
     bool from_picture_ = false;
     bool keep_ = false;

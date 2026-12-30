@@ -1,6 +1,7 @@
 // Runs that compute only what changed. The picture is compared with the kept one in blocks of 8 x 8 pixels; every layer computes the tiles
 // of 4 x 4 outputs (4 x 2 on small maps) that see a changed tile of its input. A tile whose new values differ from the kept ones by at most epsilon
 // steps of 8 bits keeps the old ones and counts as unchanged: nothing behind it is computed, and slow changes add up until they pass epsilon.
+#ifdef __aarch64__
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -364,3 +365,17 @@ double Engine::left(int stride) const {
     return all > 0 ? done / all : 0;
 }
 }  // namespace rpy
+#else
+#include <stdexcept>
+
+#include "engine.h"
+
+namespace rpy {         // not on x86 yet: every run computes everything
+void Engine::lazy(float epsilon) { if (epsilon >= 0) throw std::runtime_error("computing only what changed is not available on this processor yet"); }
+bool Engine::begin_lazy() { return true; }
+void Engine::end_lazy(double) {}
+void Engine::exec_part(const Task& t) const { exec(t); }
+double Engine::left(int) const { return 1; }
+double Engine::left_of(size_t) const { return 1; }
+}  // namespace rpy
+#endif

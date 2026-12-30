@@ -191,7 +191,7 @@ static double layer_error(const Engine& e, const Net& net, size_t i, const uint8
         const f16* p = m.row(r) + size_t(q) * size_t(m.cs);
         return m.bytes ? (double(bytes(p)[c]) - double(kZero)) / double(kInv) : double(p[c]);
     };
-    const bool conv = o.type == CONV || o.type == DWCONV, dot = conv && o.quant != kNone;
+    const bool conv = o.type == CONV || o.type == DWCONV, dot = conv && !strcmp(e.arithmetic(i), "8 bits");
     const int k = int(o.k), s = int(o.s), pad = int(o.pad), kk = k * k, n = int(net.t[o.out].c), c0 = int(net.t[o.in0].c), all = c0 + (o.type == CONV && o.extra == UPSAMPLED ? int(net.t[o.in1].c) : 0);
     const float inv = o.in0 ? kInv : 255, zero = o.in0 ? kZero : -128;
     const float *w = net.v.data() + o.weights, *b = w + size_t(n) * size_t(o.type == DWCONV ? 1 : all) * kk, *unit = net.v.data() + (dot ? o.quant + 2 * uint32_t(all) : 0);
@@ -199,7 +199,7 @@ static double layer_error(const Engine& e, const Net& net, size_t i, const uint8
     auto dropped = [&](uint32_t tensor, int c) { for (auto& u : net.unused) if (u.buf == net.t[tensor].buf && u.c == net.t[tensor].c0 + uint32_t(c)) return true; return false; };
     std::vector<char> skip(static_cast<size_t>(all));
     for (int c = 0; c < all; c++) skip[size_t(c)] = c < c0 ? dropped(o.in0, c) : dropped(o.in1, c - c0);
-    const bool coarse = o.type == CONV && k == 3 && s == 1 && !dot && c0 > 24 && std::any_of(net.ops.begin(), net.ops.end(), [](const Op& q) { return q.type == CONV && q.quant != kNone && q.in0; });
+    const bool coarse = !strcmp(e.arithmetic(i), "8-bit Winograd");
     double worst = 0, se = 0, ss = 0;
     for (int trial = 0, trials = std::min(400, 3 * y.h * y.w); trial < trials; trial++) {
         const int r = trial < 4 ? trial / 2 * (y.h - 1) : pick(0, y.h - 1), q = trial < 4 ? trial % 2 * (y.w - 1) : pick(0, y.w - 1), c = pick(0, n - 1);
@@ -269,7 +269,7 @@ static double against_exact(Exact& x, const Engine& e, size_t i) {
     }
     x.layer(i);
     const Map a = e.map(o.out);
-    if (a.bytes || strcmp(e.arithmetic(i), "fp16")) return 0;
+    if (a.bytes || !strncmp(e.arithmetic(i), "8", 1)) return 0;
     const Exact::View b = x.map(o.out);
     double off = 0, all = 0;
     for (int p = 0; p < b.h * b.w; p++) for (int c = 0; c < b.c; c++) { const double u = double(channel(e, o.out, a, p, c)), v = double(b.at(p)[c]); off += (u - v) * (u - v), all += v * v + 0.01; }
@@ -392,7 +392,7 @@ int main(int argc, char** argv) {
                     if (i == 3) { Picture p; p.y = image.data(), p.w = int(net.w), p.h = int(net.h), p.line = size_t(net.w) * 3, p.kind = Picture::RGB; if (net.w % 2 || net.h % 2) break; e.picture(p); }
                     e.run();
                     const auto got = outputs(e);
-                    if (got.size() != want.size() || memcmp(got.data(), want.data(), want.size() * 2)) wrong += "  " + std::to_string(threads) + (i == 3 ? " threads from a picture" : " threads") + " differ;";
+                    if (got.size() != want.size() || memcmp(got.data(), want.data(), want.size() * sizeof(f16))) wrong += "  " + std::to_string(threads) + (i == 3 ? " threads from a picture" : " threads") + " differ;";
                 }
             }
         } catch (const std::exception& x) { wrong += x.what(); }

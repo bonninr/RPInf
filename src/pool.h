@@ -4,11 +4,16 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#ifndef __aarch64__
+#include <immintrin.h>
+#endif
 
 namespace rpy {
 inline void relax() {       // tells the core that this thread only waits
 #ifdef __aarch64__
     asm volatile("yield");
+#else
+    _mm_pause();
 #endif
 }
 class Pool {

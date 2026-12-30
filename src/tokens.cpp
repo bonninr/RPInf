@@ -1,5 +1,6 @@
 // Layers of transformer networks in the engine: what a model says about them, how they are cut into stripes and what those read.
 // The model file describes them in tools/detr.py and tools/dfine.py.
+#ifdef __aarch64__
 #include "tokens.h"
 
 #include <algorithm>
@@ -242,3 +243,18 @@ const std::vector<Detection>& Engine::best_queries(float threshold, int most) {
     return found_;
 }
 }  // namespace rpy
+#else
+#include <stdexcept>
+
+#include "engine.h"
+
+namespace rpy {         // not on x86 yet
+void Engine::prepare_tokens() { for (auto& o : ops_) if (is_token(o)) throw std::runtime_error("transformer networks are not available on this processor yet"); }
+size_t Engine::token_weights(const Op&) const { return 0; }
+void Engine::pack_token(size_t, const float*) {}
+std::vector<std::array<int, 2>> Engine::token_stripes(const Op&) const { return {}; }
+std::vector<std::array<int, 3>> Engine::token_reads(const Op&, int, int) const { return {}; }
+void Engine::exec_token(const Task&) const {}
+const std::vector<Detection>& Engine::best_queries(float, int) { return found_; }
+}  // namespace rpy
+#endif

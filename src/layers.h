@@ -182,7 +182,7 @@ inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Ac
 }
 inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Act act, int r0, int r1) { depthwise(x, y, k, s, w, act, r0, r1, 0, y.w); }
 
-#ifdef __aarch64__      // the rest has no form for x86 yet
+#ifdef __aarch64__
 // Mean of every channel over the whole map.
 inline void mean(const Map& x, const Map& y) {
     const float32x4_t share = vdupq_n_f32(1 / float(x.h * x.w));
@@ -341,6 +341,68 @@ inline void attention(const Map& x, const Map& prepared, const Map& y, int heads
                         vst1q_f16(y.p + size_t(i + t) * y.cs + h * dv + c + k, vcvt_high_f16_f32(vcvt_f16_f32(four(k)), four(k + 4)));
                     }
             });
+        }
+    }
+}
+#else
+inline void mean(const Map& x, const Map& y) {
+    const V share = vdupq_n_f16(1 / float(x.h * x.w));
+    for (int c = 0; c < y.c; c += 8) {
+        V sum = vdupq_n_f16(0);
+        for (int r = 0; r < x.h; r++) {
+            const f16* p = x.row(r) + c;
+            for (int i = 0; i < x.w; i++, p += x.cs) sum = vaddq_f16(sum, vld1q_f16(p));
+        }
+        vst1q_f16(y.p + c, vmulq_f16(sum, share));
+    }
+}
+
+// ---- attention ----
+// out(i) = sum over j of softmax_j(query_i . key_j * scale) value_j. A token is a pixel with, per head, kd channels of its query, kd of its key and dv of its
+// value. Both products are 1 x 1 convolutions: tokens are the outputs of the keys and the inputs of the values, which are packed as weights without biases.
+struct Keys {
+    static int size(int n, int kd, int dv) { const int N = round_up(n, 16); return round_up(N * (kd + 1) + dv * (N + 1), 32); }
+};
+inline void prepare_keys(const Map& x, f16* to, int kd, int dv, int h) {
+    const int n = x.w * x.h, N = round_up(n, 16);
+    const f16* const k = x.p + h * (2 * kd + dv) + kd;
+    for (int g = 0; g < N; g += 16) {
+        for (int j = 0; j < 16; j++) *to++ = 0;
+        for (int c = 0; c < kd; c++) for (int j = g; j < g + 16; j++) *to++ = j < n ? k[size_t(j) * size_t(x.cs) + size_t(c)] : 0;
+    }
+    for (int o = 0, m; o < dv; o += m) {
+        m = dv - o <= 8 ? 8 : 16;
+        for (int j = 0; j < m; j++) *to++ = 0;
+        for (int j = 0; j < N; j++, to += m) if (j < n) memcpy(to, k + size_t(j) * size_t(x.cs) + kd + o, size_t(m) * kSize); else std::fill_n(to, m, 0.f);
+    }
+}
+// Of the first n of N numbers times scale, N a multiple of 8; the others become 0.
+inline void softmax(f16* s, int n, int N, float scale) {
+    std::fill(s + n, s + N, -INFINITY);
+    V top = vdupq_n_f16(-INFINITY), sum = vdupq_n_f16(0);
+    const V by = vdupq_n_f16(scale);
+    for (int j = 0; j < N; j += 8) top = vmaxq_f16(top, vld1q_f16(s + j));
+    const V most = vdupq_n_f16(vmaxvq_f16(top));
+    for (int j = 0; j < N; j += 8) { const V e = exp_of(vmulq_f16(vsubq_f16(vld1q_f16(s + j), most), by)); sum = vaddq_f16(sum, e), vst1q_f16(s + j, e); }
+    const V share = vdupq_n_f16(1 / vaddvq_f16(sum));
+    for (int j = 0; j < N; j += 8) vst1q_f16(s + j, vmulq_f16(vld1q_f16(s + j), share));
+    std::fill(s + n, s + N, 0.f);
+}
+inline void attention(const Map& x, const Map& prepared, const Map& y, int heads, int kd, float scale, int r0, int r1) {
+    const int n = x.w * x.h, N = round_up(n, 16), dv = y.c / heads, n1 = r1 * y.w;
+    f16* const s = scratch(size_t(kRun) * size_t(N));
+    for (int h = 0; h < heads; h++) {
+        const f16 *const keys = prepared.row(h), *const values = keys + size_t(N) * size_t(kd + 1);
+        for (int i = r0 * y.w; i < n1; i += kRun) {
+            const int T = std::min(kRun, n1 - i);
+            const f16* rows[kRun];
+            for (int t = 0; t < T; t++) rows[t] = pixel(x, i + t) + h * (2 * kd + dv);
+            for (int g = 0; g < N; g += 16) gemm_fn(0, false, T)(rows, 1, size_t(kd / 8), keys + size_t(g) * size_t(kd + 1), s + g, size_t(N) * kSize, 0);
+            for (int t = 0; t < T; t++) rows[t] = s + size_t(t) * size_t(N), softmax(s + size_t(t) * size_t(N), n, N, scale);
+            for (int o = 0, m; o < dv; o += m) {
+                m = dv - o <= 8 ? 8 : 16;
+                gemm_fn(0, m == 8, T)(rows, 1, size_t(N / 8), values + size_t(o) * size_t(N + 1), pixel(y, i) + h * dv + o, size_t(y.cs) * kSize, 0);
+            }
         }
     }
 }

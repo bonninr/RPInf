@@ -1,5 +1,5 @@
 name: x86
-# The kernels for AVX2 and for SSE4.1, on a standard runner: free in a public repository.
+# The engine and its kernels for AVX2 and for SSE4.1, on a standard runner: free in a public repository.
 on:
   push:
     branches: [avx2]
@@ -50,3 +50,28 @@ jobs:
           python3 -m venv /tmp/v && /tmp/v/bin/pip install -q onnx onnxruntime
           for k in avx2 sse; do echo "RPInf, $k"; taskset -c 0 build/bench_float-$k; done
           echo ONNX Runtime; taskset -c 0 /tmp/v/bin/python tests/bench_float.py
+  engine:
+    if: ${{ !github.event.repository.private }}
+    name: engine, ${{ matrix.kind }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [avx2, sse, avx2 sanitized, sse sanitized]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        env:
+          F: "-std=c++20 -Wall -Wextra -pthread -Isrc ${{ startsWith(matrix.kind, 'avx2') && '-mavx2 -mfma' || '-msse4.1' }} ${{ endsWith(matrix.kind, 'sanitized') && '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined' || '-O3' }}"
+        run: |
+          mkdir -p build
+          printf '%s\n' src/{model,exact,engine,lazy,detect,gate,tokens,x86}.cpp tests/test_{engine,picture,layers}.cpp | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
+          printf '%s\n' engine picture layers | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
+      - name: Test
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          printf '%s\n' "test_picture" "test_layers" ${{ endsWith(matrix.kind, 'sanitized') && '"test_engine 40 300 1 0" "test_engine 40 300 1 1000" "test_engine 40 300 1 2000"' || '"test_engine 100 1000 1 0" "test_engine 100 1000 1 1000" "test_engine 100 1000 1 2000"' }} |
+            xargs -P4 -I{} sh -c 's=$(date +%s); if build/{} > "build/{}.txt" 2>&1; then r=passed; else r=FAILED; touch build/bad; fi; (echo "{}: $r after $(($(date +%s) - s)) s"; tail -n 14 "build/{}.txt" | cut -c1-700)'
+          test ! -e build/bad

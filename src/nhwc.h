@@ -244,6 +244,16 @@ inline void conv_wino(const Map& x, const Map& y, const f16* w, const f16* bias,
         batch(runs, T, true);
         }
 }
+inline const int8_t* bytes(const f16* p) { return reinterpret_cast<const int8_t*>(p); }
+struct RgbRows {    // of an image of interleaved bytes
+    const uint8_t* image;
+    int w;
+    void operator()(int r, int8_t* to) const {
+        const uint8_t* p = image + size_t(r) * w * 3;
+        const int n = 3 * w;    // not in the loop: a byte written there might be a part of w for the compiler, which then takes one at a time
+        for (int i = 0; i < n; i++) to[i] = int8_t(p[i] ^ 128);
+    }
+};
 #ifdef __aarch64__
 // One frequency of a group of n outputs with k inputs, w(output, input). Sums beyond +-2^17 come out wrong by up to a half, because their high part
 // gets another exponent. Inputs that all have the largest value and the sign of their weight would reach 2^18, but the largest sum of two networks on
@@ -289,8 +299,6 @@ inline void dot_pixels(int kind, bool eight, const DotShape& s, const int8_t* co
     const size_t pairs = size_t(n / 4 * 2) * s.sums_step;
     f[n % 4 - 1](tail, &s, w, static_cast<char*>(out) + size_t(n / 4 * 4) * s.out_step, 1, sums ? sums + pairs / 4 : nullptr);
 }
-
-inline const int8_t* bytes(const f16* p) { return reinterpret_cast<const int8_t*>(p); }
 
 constexpr int kDotPixels = 640;  // of a call of dot_outputs
 constexpr size_t kDotHalves = size_t(kDotPixels) * 32;
@@ -447,15 +455,6 @@ inline void conv_dot_upsample(const Map& x, const Map& u, const Map& y, const f1
 // of which 3 k are used.
 inline constexpr int rgb_run(int k) { return k == 3 ? 12 : 20; }
 inline size_t dot_rgb_scratch(int w, int k) { return kDotHalves + size_t((k + 1) * (3 * w + 32)) / 2 + 64; }
-struct RgbRows {    // of an image of interleaved bytes
-    const uint8_t* image;
-    int w;
-    void operator()(int r, int8_t* to) const {
-        const uint8_t* p = image + size_t(r) * w * 3;
-        const int n = 3 * w;    // not in the loop: a byte written there might be a part of w for the compiler, which then takes one at a time
-        for (int i = 0; i < n; i++) to[i] = int8_t(p[i] ^ 128);
-    }
-};
 // fill(row, to) writes one row of the image, 3 * iw bytes of RGB - 128. border: colour around the image, red | green << 8 | blue << 16.
 template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* halves, uint32_t border = 0, int b0 = 0, int b1 = 1 << 30) {
     const DotShape s{size_t(k), 0, size_t(3 * stride), 0, 0};
@@ -596,6 +595,44 @@ inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const 
                 r += ks * T;
             }
             wg += pairs_size(ks * K, n);
+        }
+    }
+}
+
+// Rows [r0, r1) of a 3 x 3 convolution, or of a 6 x 6 one with padding 2, of an RGB image, whose bytes are exact here. Weights: groups with k runs of so many
+// inputs, of which 3 k are used. fill, border: as in the form for Arm above.
+constexpr int rgb_run(int k) { return k == 3 ? 16 : 24; }
+constexpr int kByte = 32;                               // what stands for a step of a byte
+inline size_t dot_rgb_scratch(int w, int k) { return size_t((k + 2) * (3 * w + 64)) / 2 + 64; }
+template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0) {
+    const int pad = (k - 1) / 2, O = round_up(y.c, 8), n = 3 * iw;
+    const size_t row = size_t(n + 64);
+    int16_t *const q = reinterpret_cast<int16_t*>(buf), *const outside = q + size_t(k) * row;      // the last k rows by number modulo k; a row of the border
+    int8_t* const fresh = reinterpret_cast<int8_t*>(outside + row);
+    for (size_t i = 0; i < row; i++) outside[i] = int16_t((border >> i % 3 * 8 & 255) * kByte);
+    for (int j = 0; j < k; j++) memcpy(q + size_t(j) * row, outside, row * 2);
+    int held[6] = {-9, -9, -9, -9, -9, -9};
+    for (int r = r0; r < r1; r++) {
+        const int16_t* rows[6];
+        for (int j = 0; j < k; j++) {
+            const int in = r * stride - pad + j, slot = (in + k) % k;
+            const bool inside = in >= 0 && in < h;
+            int16_t* const d = q + size_t(slot) * row;
+            rows[j] = inside ? d : outside;
+            if (!inside || held[slot] == in) continue;
+            fill(in, fresh), held[slot] = in;
+            for (int i = 0; i < n; i++) d[3 * pad + i] = int16_t((fresh[i] + 128) * kByte);
+        }
+        const f16* wg = w;
+        for (int o = 0, m; o < O; o += m) {
+            m = O - o <= 8 ? 8 : 16;
+            for (int b = 0; b < y.w; b += kRun) {
+                const int T = std::min(kRun, y.w - b);
+                const int16_t* at[6 * kRun];
+                for (int j = 0; j < k; j++) for (int t = 0; t < T; t++) at[j * T + t] = rows[j] + size_t(b + t) * size_t(3 * stride);
+                rpy_pairs_table[act * 2 + (m == 8)][T - 1](at, size_t(k), size_t(rgb_run(k) / 8), wg, y.row(r) + size_t(b) * y.cs + o, size_t(y.cs) * kSize, act.floor, 1.f / (255 * kByte));
+            }
+            wg += pairs_size(k * rgb_run(k), m);
         }
     }
 }

@@ -62,8 +62,14 @@ inline Sums add_products(Sums s, Sums x, const int16_t* w) {
 inline V as_floats(Sums s) { return {_mm_cvtepi32_ps(s.l), _mm_cvtepi32_ps(s.h)}; }
 inline void store_rounded(int16_t* p, V v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packs_epi32(_mm_cvtps_epi32(v.l), _mm_cvtps_epi32(v.h))); }
 #endif
+#ifdef __AVX2__
+inline bool any_above(V a, f16 limit) { return _mm256_movemask_ps(_mm256_cmp_ps(a, _mm256_set1_ps(limit), _CMP_GT_OQ)); }
+#else
+inline bool any_above(V a, f16 limit) { return _mm_movemask_ps(_mm_cmpgt_ps(_mm_max_ps(a.l, a.h), _mm_set1_ps(limit))); }
+#endif
 using float16x8_t = V;
 inline f16 vmaxvq_f16(V a) { f16 v[8]; vst1q_f16(v, a); for (int i = 1; i < 8; i++) v[0] = v[0] < v[i] ? v[i] : v[0]; return v[0]; }
+inline f16 vaddvq_f16(V a) { f16 v[8], s = 0; vst1q_f16(v, a); for (f16 u : v) s += u; return s; }
 inline V vmulq_n_f16(V a, f16 b) { return vmulq_f16(a, vdupq_n_f16(b)); }
 
 // While this object lives, subnormal numbers count as zero on this thread: they would take a hundred times as long.
@@ -75,15 +81,19 @@ public:
     FlushSubnormals(const FlushSubnormals&) = delete;
 };
 
-// x / (1 + e^-x). e^y = 2^n e^r with |r| <= ln 2 / 2, where the first 7 terms of the series are exact to a unit in the last place.
+// e^y = 2^n e^r with |r| <= ln 2 / 2, where the first 7 terms of the series are exact to a unit in the last place.
+struct Exp { V power, rest; };          // 2^n, e^r
+inline Exp exp_parts(V v) {
+    const V y = vminq_f16(vmaxq_f16(v, vdupq_n_f16(-87)), vdupq_n_f16(87));
+    const V n = vrndnq_f16(vmulq_n_f16(y, 1.44269504f));
+    const V r = vfmsq_f16(vfmsq_f16(y, n, vdupq_n_f16(0.693359375f)), n, vdupq_n_f16(-2.12194440e-4f));
+    V p = vfmaq_f16(vdupq_n_f16(1 / 120.f), r, vdupq_n_f16(1 / 720.f));
+    for (float c : {1 / 24.f, 1 / 6.f, 0.5f, 1.f, 1.f}) p = vfmaq_f16(vdupq_n_f16(c), p, r);
+    return {two_to(n), p};
+}
+inline V exp_of(V v) { const Exp e = exp_parts(v); return vmulq_f16(e.power, e.rest); }
+// x / (1 + e^-x)
 struct Silu {
-    V operator()(V x) const {
-        const V one = vdupq_n_f16(1), y = vminq_f16(vmaxq_f16(vsubq_f16(vdupq_n_f16(0), x), vdupq_n_f16(-87)), vdupq_n_f16(87));
-        const V n = vrndnq_f16(vmulq_n_f16(y, 1.44269504f));
-        const V r = vfmsq_f16(vfmsq_f16(y, n, vdupq_n_f16(0.693359375f)), n, vdupq_n_f16(-2.12194440e-4f));
-        V p = vfmaq_f16(vdupq_n_f16(1 / 120.f), r, vdupq_n_f16(1 / 720.f));
-        for (float c : {1 / 24.f, 1 / 6.f, 0.5f, 1.f, 1.f}) p = vfmaq_f16(vdupq_n_f16(c), p, r);
-        return vdivq_f16(x, vfmaq_f16(one, p, two_to(n)));
-    }
+    V operator()(V x) const { const Exp e = exp_parts(vsubq_f16(vdupq_n_f16(0), x)); return vdivq_f16(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
 };
 }  // namespace rpy
