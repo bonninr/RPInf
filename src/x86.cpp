@@ -79,47 +79,40 @@ template <int T, int N> void wino_mul(const f16* x, const f16* w, f16* y, size_t
 }
 
 // ---- products of 16-bit integers, see src/nhwc.h ----
-// The pointers have to be in an array: computed in the loop, they made GCC keep the sums in memory.
-template <int T, int N> RPY_IN void pair_sums(Sums (&sum)[T][N], const int16_t* const (&p)[T], size_t k, const int16_t*& w) {
-    for (size_t c = 0; c < k; c += 2, w += 16 * N)
-        times<T>([&](auto t) { const Sums x = two_values(p[t] + c); times<N>([&](auto j) { sum[t][j] = add_products(sum[t][j], x, w + 16 * j); }); });
+// Pixels F to F + M of T: y = act(sums of products scale unit + bias). A function of its own for all layers: put into the loop over the frequencies
+// of Winograd tiles, GCC kept the sums in memory.
+template <int T, int N, int A, bool B, int F, int M> __attribute__((noinline)) void pairs_block(const int16_t* const* rows, size_t ks, size_t k, const int16_t* q, const f16* scale, const f16* bias, f16* out, size_t step, f16 floor, f16 unit) {
+    Sums sum[M][N];
+    times<M>([&](auto t) { times<N>([&](auto j) { sum[t][j] = no_sums(); }); });
+    for (size_t s = 0; s < ks; s++) {
+        const int16_t* p[M];
+        times<M>([&](auto t) { p[t] = rows[s * T + F + t]; });
+        for (size_t c = 0; c < k; c += 2, q += 16 * N)
+            times<M>([&](auto t) { const Sums x = two_values(p[t] + c); times<N>([&](auto j) { sum[t][j] = add_products(sum[t][j], x, q + 16 * j); }); });
+    }
+    times<M>([&](auto t) { times<N>([&](auto j) {
+        const V s = vmulq_f16(load(scale + 8 * j), all(unit)), v = as_floats(sum[t][j]);
+        vst1q_f16(reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + (F + t) * step) + 8 * j, B ? activate<A>(fma(v, s, load(bias + 8 * j)), all(floor)) : vmulq_f16(v, s));
+    }); });
 }
-template <int T, int N, int A, int F = 0, int M = T> void pairs(const int16_t* const* rows, size_t ks, size_t k8, const f16* w, f16* out, size_t step, f16 floor, f16 unit) {
+template <int T, int N, int A, bool B, int F = 0, int M = T> RPY_IN void pairs_parts(const int16_t* const* rows, size_t ks, size_t k, const int16_t* q, const f16* scale, const f16* bias, f16* out, size_t step, f16 floor, f16 unit) {
     if constexpr (M * N > kSums) {
-        pairs<T, N, A, F, (M + 1) / 2>(rows, ks, k8, w, out, step, floor, unit);
-        pairs<T, N, A, F + (M + 1) / 2, M / 2>(rows, ks, k8, w, out, step, floor, unit);
-    } else {
-        Sums sum[M][N];
-        times<M>([&](auto t) { times<N>([&](auto j) { sum[t][j] = no_sums(); }); });
-        const int16_t* q = reinterpret_cast<const int16_t*>(w + 16 * N);
-        for (size_t s = 0; s < ks; s++) {
-            const int16_t* p[M];
-            times<M>([&](auto t) { p[t] = rows[s * T + F + t]; });
-            pair_sums<M, N>(sum, p, 8 * k8, q);
-        }
-        times<M>([&](auto t) { times<N>([&](auto j) {
-            const V v = fma(as_floats(sum[t][j]), vmulq_f16(load(w + 8 * (N + j)), all(unit)), load(w + 8 * j));
-            vst1q_f16(reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + (F + t) * step) + 8 * j, activate<A>(v, all(floor)));
-        }); });
-    }
+        pairs_parts<T, N, A, B, F, (M + 1) / 2>(rows, ks, k, q, scale, bias, out, step, floor, unit);
+        pairs_parts<T, N, A, B, F + (M + 1) / 2, M / 2>(rows, ks, k, q, scale, bias, out, step, floor, unit);
+    } else pairs_block<T, N, A, B, F, M>(rows, ks, k, q, scale, bias, out, step, floor, unit);
 }
-template <int T, int N> void wino_pairs_tiles(const int16_t* x, const f16* w, f16* y, size_t k, f16 unit) {
-    if constexpr (T * N > kSums) wino_pairs_tiles<(T + 1) / 2, N>(x, w, y, k, unit), wino_pairs_tiles<T / 2, N>(x + (T + 1) / 2 * k, w, y + (T + 1) / 2 * N * 8, k, unit);
-    else {
-        Sums sum[T][N];
-        times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = no_sums(); }); });
-        const int16_t* q = reinterpret_cast<const int16_t*>(w + 8 * N);
-        const int16_t* p[T];
-        times<T>([&](auto t) { p[t] = x + size_t(t) * k; });
-        pair_sums<T, N>(sum, p, k, q);
-        times<N>([&](auto j) { const V scale = vmulq_f16(load(w + 8 * j), all(unit)); times<T>([&](auto t) { vst1q_f16(y + (t * N + j) * 8, vmulq_f16(as_floats(sum[t][j]), scale)); }); });
-    }
+template <int T, int N, int A> void pairs(const int16_t* const* rows, size_t ks, size_t k8, const f16* w, f16* out, size_t step, f16 floor, f16 unit) {
+    pairs_parts<T, N, A, true>(rows, ks, 8 * k8, reinterpret_cast<const int16_t*>(w + 16 * N), w + 8 * N, w, out, step, floor, unit);
 }
 // Sizes count 16-bit inputs, except the step of y, which is not needed: the outputs lie one after the other.
 template <int T, int N> void wino_pairs(const int8_t* x, const void* weights, f16* y, size_t k, size_t step, size_t n, const f16* scales, size_t) {
     const int16_t* q = reinterpret_cast<const int16_t*>(x);
     const f16* w = static_cast<const f16*>(weights);
-    for (size_t f = 0; f < n; f++, q += step, w += (k / 2 + 1) * 8 * N, y += T * N * 8) wino_pairs_tiles<T, N>(q, w, y, k, scales[f]);
+    for (size_t f = 0; f < n; f++, q += step, w += (k / 2 + 1) * 8 * N, y += T * N * 8) {
+        const int16_t* rows[T];
+        for (size_t t = 0; t < T; t++) rows[t] = q + t * k;
+        pairs_parts<T, N, NONE, false>(rows, 1, k, reinterpret_cast<const int16_t*>(w + 8 * N), w, nullptr, y, 8 * N * sizeof(f16), 0, scales[f]);
+    }
 }
 
 // ---- transforms, see wino_six and wino_out in kernels/neon.py ----

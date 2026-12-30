@@ -40,7 +40,7 @@ jobs:
           python3 - <<'P'
           import re        # the inner loops may not store their sums
           for f in re.split(r"\n\n", open("build/x.s").read()):
-              if re.search(r"wino_pairs_tiles<6, 2>|::pairs<6, 2, 0, 0, 6>|wino_block<6, 2>", f.split("\n")[0]):
+              if re.search(r"pairs_block<6, 2, 1, true, 0, 6>|pairs_block<\d+, 2, 0, false, 0, [56]>|wino_block<6, 2>", f.split("\n")[0]):
                   l = f.split("\n"); at = [i for i, x in enumerate(l) if "vpmaddwd" in x or "vfmadd" in x][:12]
                   if at: print(l[0][17:90], "stores in the loop:", sum("mm" in x and "),%ymm" not in x and x.rstrip().endswith(")") for x in l[at[0]:at[-1]]))
           P
