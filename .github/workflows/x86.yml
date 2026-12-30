@@ -1,0 +1,40 @@
+name: x86
+# The kernels for AVX2, on a standard runner: free in a public repository.
+on:
+  push:
+    branches: [avx2]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  kernels:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          lscpu | grep -E "Model name|^CPU\(s\)|L2|L3"
+          grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo
+          mkdir -p build
+          F="-std=c++20 -Wall -Wextra -mavx2 -mfma -mf16c -Isrc"
+          g++ $F -O3 src/avx2.cpp tests/test_kernels.cpp -o build/test_kernels & a=$!
+          g++ $F -O3 src/avx2.cpp tests/bench_float.cpp -o build/bench_float & b=$!
+          g++ $F -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined src/avx2.cpp tests/test_kernels.cpp -o build/test_sanitized & c=$!
+          wait $a && wait $b && wait $c
+      - name: Test
+        run: |
+          for t in test_kernels test_sanitized; do
+            build/$t > build/log.txt || bad=1
+            grep -v ^PASS build/log.txt || true; echo "$t: $(grep -c ^PASS build/log.txt) passed"
+          done
+          exit ${bad:-0}
+      - name: Speed on one core
+        run: |
+          python3 -m venv /tmp/v && /tmp/v/bin/pip install -q onnx onnxruntime
+          echo RPInf; taskset -c 0 build/bench_float
+          echo ONNX Runtime; taskset -c 0 /tmp/v/bin/python tests/bench_float.py

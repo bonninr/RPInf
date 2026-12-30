@@ -102,17 +102,17 @@ int main() {
             const int R = 8, a = 1;
             std::vector<f16> rv, zv;
             Map ring{aligned(rv, size_t(R) * q.w * xs), q.c, q.h, q.w, xs, R}, z{aligned(zv, size_t(oh) * ow * y.cs), q.o, oh, ow, y.cs};
-            for (int r = std::max(0, 4 * a - 1); r < std::min(q.h, 4 * a + 5); r++) memcpy(ring.row(r), x.row(r), size_t(q.w) * xs * 2);
+            for (int r = std::max(0, 4 * a - 1); r < std::min(q.h, 4 * a + 5); r++) memcpy(ring.row(r), x.row(r), size_t(q.w) * xs * kSize);
             conv_wino(ring, z, w0, b0, q.kind == WINO_PLUS ? &p : nullptr, limited(q.act), a, a + 1, buf);
-            for (int n = 4 * a * ow; n < 4 * (a + 1) * ow; n++) same &= !memcmp(pixel(z, n), pixel(y, n), size_t(q.o) * 2);
+            for (int n = 4 * a * ow; n < 4 * (a + 1) * ow; n++) same &= !memcmp(pixel(z, n), pixel(y, n), size_t(q.o) * kSize);
         }
         if (dw)                     // for a depthwise layer one output row at a time
             for (int a = 0; a < oh && q.h > 8; a++) {
                 std::vector<f16> rv, zv;
                 Map ring{aligned(rv, size_t(8) * q.w * xs), q.c, q.h, q.w, xs, 8}, z{aligned(zv, size_t(oh) * ow * y.cs), q.o, oh, ow, y.cs};
-                for (int r = std::max(0, a * q.s - pad); r < std::min(q.h, a * q.s - pad + q.k); r++) memcpy(ring.row(r), x.row(r), size_t(q.w) * xs * 2);
+                for (int r = std::max(0, a * q.s - pad); r < std::min(q.h, a * q.s - pad + q.k); r++) memcpy(ring.row(r), x.row(r), size_t(q.w) * xs * kSize);
                 depthwise(ring, z, q.k, q.s, w0, limited(q.act), a, a + 1);
-                for (int n = a * ow; n < (a + 1) * ow; n++) same &= !memcmp(pixel(z, n), pixel(y, n), size_t(q.o) * 2);
+                for (int n = a * ow; n < (a + 1) * ow; n++) same &= !memcmp(pixel(z, n), pixel(y, n), size_t(q.o) * kSize);
             }
         // Random tiles or columns alone: the same values there, nothing elsewhere.
         bool parts = true;
@@ -166,9 +166,15 @@ int main() {
     double worst = 0;
     const Silu silu;
     for (int i = 0; i < 65536; i++) {
+#ifdef __aarch64__
         const V v = vreinterpretq_f16_u16(vdupq_n_u16(uint16_t(i)));
-        const double a = double(vgetq_lane_f16(v, 0));
-        if (std::isfinite(a)) worst = std::max(worst, std::fabs(double(vgetq_lane_f16(silu(v), 0)) - (a > 700 ? a : a < -700 ? 0 : a / (1 + std::exp(-a)))) / std::max(1.0, a));
+#else
+        const V v = _mm256_cvtph_ps(_mm_set1_epi16(short(i)));
+#endif
+        f16 from[8], to[8];
+        vst1q_f16(from, v), vst1q_f16(to, silu(v));
+        const double a = double(from[0]);
+        if (std::isfinite(a)) worst = std::max(worst, std::fabs(double(to[0]) - (a > 700 ? a : a < -700 ? 0 : a / (1 + std::exp(-a)))) / std::max(1.0, a));
     }
     const bool ok = worst < 0.001;
     printf("%s SiLU, all fp16 values: max error %.5f (relative above 1)\n", ok ? "PASS" : "FAIL", worst);
@@ -181,7 +187,7 @@ int main() {
         for (int i = 0; i < h * w * K; i++) x.p[i] = f16(d(rng));
         for (int i = 0; i < oh * ow * K; i++) y.p[i] = 77;
         for (int r = 0; r < oh; r++) {
-            for (int j = std::max(0, 2 * r - 1); j < std::min(h, 2 * r + 2); j++) memcpy(ring.row(j), x.row(j), size_t(w) * K * 2);
+            for (int j = std::max(0, 2 * r - 1); j < std::min(h, 2 * r + 2); j++) memcpy(ring.row(j), x.row(j), size_t(w) * K * kSize);
             maxpool3(ring, y, r, r + 1);
         }
         int wrong = 0;

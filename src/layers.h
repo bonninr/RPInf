@@ -24,7 +24,7 @@ inline void add(const Map& a, const Map& b, const Map& y, int r0, int r1) {
     }
 }
 inline void copy(const Map& a, const Map& y, int r0, int r1) {
-    for (int p = r0 * y.w; p < r1 * y.w; p++) memcpy(pixel(y, p), pixel(a, p), size_t(round_up(y.c, 8)) * 2);
+    for (int p = r0 * y.w; p < r1 * y.w; p++) memcpy(pixel(y, p), pixel(a, p), size_t(round_up(y.c, 8)) * kSize);
 }
 inline void up2(const Map& a, const Map& y, int r0, int r1) {
     for (int r = r0; r < r1; r++)
@@ -137,7 +137,7 @@ inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Ac
                                                    {{rpy_dw5s1, rpy_dw5s1_silu, rpy_dw5s1_relu}, {rpy_dw5s2, rpy_dw5s2_silu, rpy_dw5s2_relu}}};
     Depthwise* const row = kernel[k == 5][s - 1][act];
     const int pad = k / 2, first = r0 * s - pad, rows = (r1 - r0 - 1) * s + k;  // of the input
-    const size_t step = size_t(x.cs) * 2, out_step = size_t(y.cs) * 2;
+    const size_t step = size_t(x.cs) * kSize, out_step = size_t(y.cs) * kSize;
     // Columns that see only pixels inside: [in0, in1). A narrow map goes through one strip as a whole.
     int in0 = std::clamp((pad + s - 1) / s, x0, x1), in1 = std::clamp((x.w - k + pad) / s + 1, in0, x1);
     if (x.w <= kNarrow) in0 = in1 = x1;
@@ -153,11 +153,11 @@ inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Ac
                 const f16* const p = r >= 0 && r < x.h ? x.row(r) + c : nullptr;
                 for (int i = left; i < left + n; i++, d += 8) vst1q_f16(d, p && i >= 0 && i < x.w ? vld1q_f16(p + size_t(i) * size_t(x.cs)) : vdupq_n_f16(0));
             }
-            const size_t steps[5] = {16, 16, 16, 16, 16};
+            const size_t steps[5] = {8 * kSize, 8 * kSize, 8 * kSize, 8 * kSize, 8 * kSize};
             for (int r = r0; r < r1; r++) {
                 const f16* p[5];
                 for (int j = 0; j < k; j++) p[j] = strip + size_t((r - r0) * s + j) * size_t(n) * 8;
-                row(p, v, at(y, r, a) + c, 16, out_step, size_t(b - a), steps, act.floor);
+                row(p, v, at(y, r, a) + c, 8 * kSize, out_step, size_t(b - a), steps, act.floor);
             }
         };
         edge(x0, in0);
@@ -176,6 +176,7 @@ inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Ac
 }
 inline void depthwise(const Map& x, const Map& y, int k, int s, const f16* w, Act act, int r0, int r1) { depthwise(x, y, k, s, w, act, r0, r1, 0, y.w); }
 
+#ifdef __aarch64__      // the rest has no form for x86 yet
 // Mean of every channel over the whole map.
 inline void mean(const Map& x, const Map& y) {
     const float32x4_t share = vdupq_n_f32(1 / float(x.h * x.w));
@@ -337,4 +338,5 @@ inline void attention(const Map& x, const Map& prepared, const Map& y, int heads
         }
     }
 }
+#endif
 }  // namespace rpy

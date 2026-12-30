@@ -11,6 +11,14 @@
 #include "neon.h"
 
 namespace rpy {
+#ifdef __aarch64__
+constexpr bool kDots = true;                             // there are kernels for 8-bit products
+constexpr int kRun = 8, kTiles = 10;                     // pixels of a product, tiles in a batch
+#else
+constexpr bool kDots = false;
+constexpr int kRun = 6, kTiles = 12;
+#endif
+constexpr size_t kSize = sizeof(f16);
 struct Map {
     f16* p;
     int c, h, w, cs;
@@ -44,7 +52,7 @@ extern "C" void rpy_wino_in(const WinoIn* s, f16* out);
 using WinoOutFn = void(const f16* in, const WinoOut* s, const f16* bias, f16 floor);
 extern "C" WinoOutFn rpy_wino_out, rpy_wino_out_silu, rpy_wino_out_relu, rpy_wino_out_plus, rpy_wino_out_silu_plus, rpy_wino_out_relu_plus;
 using WinoMul = void(const f16* x, const f16* w, f16* y, size_t k_bytes, size_t step_bytes, size_t n);
-extern "C" WinoMul* const rpy_wino_mul_table[2][10];  // [16 outputs, 8 outputs][tiles - 1]
+extern "C" WinoMul* const rpy_wino_mul_table[2][kTiles];  // [16 outputs, 8 outputs][tiles - 1]
 
 extern "C" void rpy_wino_quantize(const f16* x, int8_t* q, size_t vectors, size_t frequencies, f16* scales);
 using WinoDot = void(const int8_t* x, const void* w, f16* y, size_t k_bytes, size_t step_bytes, size_t n, const f16* scales, size_t y_step_bytes);
@@ -69,14 +77,14 @@ inline void neighbours(const Map& m, int k, int y, int x, const f16** p, int ste
 // Weights: per group of 16 outputs (8 when that covers the rest) [biases][k * k][c][outputs].
 inline void conv_direct(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1) {
     const int ks = k * k, K = round_up(x.c, 8), O = round_up(y.c, 8);
-    const int fresh = k == 1 ? K * 2 : s * s * K * 2;               // input bytes first touched by one output pixel
-    const int NB = std::max(8, std::min(128, 24576 / fresh / 8 * 8));  // block of pixels that stays in L1
+    const int fresh = k == 1 ? K * int(kSize) : s * s * K * int(kSize);               // input bytes first touched by one output pixel
+    const int NB = std::max(kRun, std::min(128, 24576 / fresh) / kRun * kRun);  // block of pixels that stays in L1
     const f16* rows[128 * 9];
     for (int b = n0; b < n1; b += NB) {
         const int e = std::min(n1, b + NB);
         const f16** r = rows;
-        for (int g = b; g < e; g += 8) {
-            const int T = std::min(8, e - g);
+        for (int g = b; g < e; g += kRun) {
+            const int T = std::min(kRun, e - g);
             if (k == 1 && s == 1) for (int t = 0; t < T; t++) *r++ = x.p + size_t(g + t) * x.cs;
             else {
                 int oy = g / y.w, ox = g % y.w;
@@ -93,9 +101,9 @@ inline void conv_direct(const Map& x, const Map& y, int k, int s, int pad, const
             const bool eight = O - o <= 8;
             const int n = eight ? 8 : 16;
             r = rows;
-            for (int g = b; g < e; g += 8) {
-                const int T = std::min(8, e - g);
-                gemm_fn(gemm_kind(act), eight, T)(r, size_t(ks), size_t(K / 8), wg, y.p + size_t(g) * y.cs + o, size_t(y.cs) * 2, act.floor);
+            for (int g = b; g < e; g += kRun) {
+                const int T = std::min(kRun, e - g);
+                gemm_fn(gemm_kind(act), eight, T)(r, size_t(ks), size_t(K / 8), wg, y.p + size_t(g) * y.cs + o, size_t(y.cs) * kSize, act.floor);
                 r += ks * T;
             }
             wg += size_t(ks * K + 1) * n;
@@ -117,14 +125,14 @@ inline void conv_upsample(const Map& x, const Map& u, const Map& y, const f16* w
         for (int o = 0, n; o < O; o += n) {
             n = O - o <= 8 ? 8 : 16;
             for (int j = r; j < r + 2; j++)
-                for (int i = 0; i < y.w; i += 8) {
-                    const int T = std::min(8, y.w - i);
+                for (int i = 0; i < y.w; i += kRun) {
+                    const int T = std::min(kRun, y.w - i);
                     const f16* rows[16];
                     for (int t = 0; t < T; t++) {
                         rows[t] = x.p + (size_t(j) * x.w + i + t) * x.cs;
                         rows[T + t] = buf + size_t((i + t) / 2) * O + o;
                     }
-                    gemm_fn(gemm_kind(act, true), n == 8, T)(rows, 1, size_t(K / 8), wg, y.p + (size_t(j) * y.w + i) * y.cs + o, size_t(y.cs) * 2, act.floor);
+                    gemm_fn(gemm_kind(act, true), n == 8, T)(rows, 1, size_t(K / 8), wg, y.p + (size_t(j) * y.w + i) * y.cs + o, size_t(y.cs) * kSize, act.floor);
                 }
             wg += size_t(K) * n;
         }
@@ -149,7 +157,7 @@ inline void wino_inputs(const Map& x, int r, int t0, int T, bool start, f16* X, 
     }
     for (int t = t0, n; t < t0 + T; t += n) {
         const int first = 4 * t + 1;                         // of the new columns
-        WinoIn s{{}, cs * 2, K / 8, step * 2, 1, K * 2, carry + t % 2 * 96, t % 2 ? -192 : 192};
+        WinoIn s{{}, cs * kSize, K / 8, step * kSize, 1, K * kSize, carry + t % 2 * 96, ptrdiff_t(kSize) * (t % 2 ? -96 : 96)};
         n = 1;
         if (first + 4 <= x.w) {
             n = std::min(t0 + T - t, (x.w - first) / 4);
@@ -160,9 +168,9 @@ inline void wino_inputs(const Map& x, int r, int t0, int T, bool start, f16* X, 
             std::fill_n(edge, 24 * K, f16(0));
             for (int i = 0; i < 6; i++) {
                 s.rows[i] = edge + size_t(i) * 4 * K;
-                if (row[i]) for (int c = first; c < x.w; c++) memcpy(edge + size_t(i * 4 + c - first) * K, row[i] + size_t(c) * cs, K * 2);
+                if (row[i]) for (int c = first; c < x.w; c++) memcpy(edge + size_t(i * 4 + c - first) * K, row[i] + size_t(c) * cs, K * kSize);
             }
-            s.column = K * 2;
+            s.column = K * kSize;
         }
         s.tiles = size_t(n);
         rpy_wino_in(&s, X + size_t(t - t0) * K);
@@ -175,16 +183,16 @@ inline void wino_outputs(const Map& y, const Map* plus, int r, int t0, int T, co
     WinoOutFn* const f = kernel[plus != nullptr][act];
     const int inside = 4 * r + 4 <= y.h ? std::min(T, y.w / 4 - t0) : 0;
     auto at = [&](const Map& m, int i, int j) { return m.row(i) + size_t(j) * size_t(m.cs) + g; };
-    WinoOut s{step * 2, at(y, 4 * r, 4 * t0), size_t(y.w) * size_t(y.cs) * 2, size_t(y.cs) * 2, nullptr, 0, 0, size_t(n / 8), size_t(inside)};
-    if (plus) s.plus = at(*plus, 4 * r, 4 * t0), s.plus_row = size_t(plus->w) * size_t(plus->cs) * 2, s.plus_column = size_t(plus->cs) * 2;
+    WinoOut s{step * kSize, at(y, 4 * r, 4 * t0), size_t(y.w) * size_t(y.cs) * kSize, size_t(y.cs) * kSize, nullptr, 0, 0, size_t(n / 8), size_t(inside)};
+    if (plus) s.plus = at(*plus, 4 * r, 4 * t0), s.plus_row = size_t(plus->w) * size_t(plus->cs) * kSize, s.plus_column = size_t(plus->cs) * kSize;
     if (inside > 0) f(Y, &s, bias + g, act.floor);
     for (int t = std::max(inside, 0); t < T; t++) {          // pixels beyond the edge of the map go to the buffer
         auto pixels = [&](auto&& each) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) if (4 * r + i < y.h && 4 * (t0 + t) + j < y.w) each(4 * r + i, 4 * (t0 + t) + j, size_t((i * 4 + j) * n)); };
         f16* const add = edge + 16 * n;
-        if (plus) std::fill_n(add, 16 * n, f16(0)), pixels([&](int i, int j, size_t e) { memcpy(add + e, at(*plus, i, j), size_t(n) * 2); });
-        s.y = edge, s.plus = add, s.row = s.plus_row = size_t(n) * 8, s.column = s.plus_column = size_t(n) * 2, s.tiles = 1;
+        if (plus) std::fill_n(add, 16 * n, f16(0)), pixels([&](int i, int j, size_t e) { memcpy(add + e, at(*plus, i, j), size_t(n) * kSize); });
+        s.y = edge, s.plus = add, s.row = s.plus_row = size_t(n) * 4 * kSize, s.column = s.plus_column = size_t(n) * kSize, s.tiles = 1;
         f(Y + t * n, &s, bias + g, act.floor);
-        pixels([&](int i, int j, size_t e) { memcpy(at(y, i, j), edge + e, size_t(n) * 2); });
+        pixels([&](int i, int j, size_t e) { memcpy(at(y, i, j), edge + e, size_t(n) * kSize); });
     }
 }
 
@@ -198,7 +206,7 @@ inline void wino_outputs(const Map& y, const Map* plus, int r, int t0, int T, co
 #ifndef RPY_DOT_TILES
 #define RPY_DOT_TILES 5
 #endif
-constexpr int kTiles = 10, kDotTiles = RPY_DOT_TILES;                    // tiles in a batch, by the kind of products
+constexpr int kDotTiles = RPY_DOT_TILES;                    // tiles in a batch, by the kind of products
 inline size_t wino_scratch(int c, bool dot) {
     const size_t K = size_t(round_up(c, 8)), most = dot ? kDotTiles : kTiles;
     return 36 * most * (K + 16) + 48 * K + 32 * 16 + (dot ? 40 + 18 * most * K : 0);
@@ -211,11 +219,11 @@ inline void conv_wino(const Map& x, const Map& y, const f16* w, const f16* bias,
     struct Run { int r, t0, n; };                            // neighbours in a row
     auto batch = [&](const Run* runs, int T, bool start) {
         for (int i = 0, t = 0; t < T; t += runs[i++].n) wino_inputs(x, runs[i].r, runs[i].t0, runs[i].n, start, X + size_t(t) * K, size_t(T) * K, carry);
-        if (dot) rpy_wino_quantize(X, Q, size_t(T * K / 8), 36, scales);
+        if constexpr (kDots) if (dot) rpy_wino_quantize(X, Q, size_t(T * K / 8), 36, scales);
         for (int g = 0, n; g < O; g += n) {
             n = O - g <= 8 ? 8 : 16;
-            if (dot) rpy_wino_dot_table[n == 8][T - 1](Q, w + size_t(36) * (K / 2 + 1) * g, Y, size_t(K), size_t(T) * K, 36, scales, size_t(T * n) * 2);
-            else rpy_wino_mul_table[n == 8][T - 1](X, w + size_t(36) * K * g, Y, size_t(K) * 2, size_t(T) * K * 2, 36);
+            if constexpr (kDots) if (dot) rpy_wino_dot_table[n == 8][T - 1](Q, w + size_t(36) * (K / 2 + 1) * g, Y, size_t(K), size_t(T) * K, 36, scales, size_t(T * n) * 2);
+            if (!kDots || !dot) rpy_wino_mul_table[n == 8][T - 1](X, w + size_t(36) * K * g, Y, size_t(K) * kSize, size_t(T) * K * kSize, 36);
             for (int i = 0, t = 0; t < T; t += runs[i++].n) wino_outputs(y, plus, runs[i].r, runs[i].t0, runs[i].n, Y + t * n, size_t(T * n), bias, act, g, n, edge);
         }
     };
@@ -248,6 +256,7 @@ template <class W> void pack_wino_dot(f16* d, int n, int k, W&& w) {
     }
 }
 
+#ifdef __aarch64__
 // ---- 8-bit integer convolutions: an fp16 input is quantized per channel right before use ----
 // Maps that only such convolutions read, and only convolutions write, are kept in 8 bits.
 struct DotShape {
@@ -509,4 +518,5 @@ template <class W> void pack_group(char* d, int n, int k, bool low, const DotOut
         first[o] = int32_t(uint32_t(sum));
     }
 }
+#endif
 }  // namespace rpy
