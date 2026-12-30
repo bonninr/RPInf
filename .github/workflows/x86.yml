@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build
         env:
-          F: "-std=c++20 -Wall -Wextra -pthread -Isrc ${{ startsWith(matrix.kind, 'avx2') && '-mavx2 -mfma' || startsWith(matrix.kind, 'a72') && '-mcpu=cortex-a72' || '-msse4.1' }} ${{ contains(matrix.kind, 'sanitized') && '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined' || '-O3' }} ${{ startsWith(matrix.kind, 'a72 s') && '-O2 -fno-var-tracking-assignments' || '' }}"
+          F: "-std=c++20 -Wall -Wextra -pthread -Isrc ${{ startsWith(matrix.kind, 'avx2') && '-mavx2 -mfma' || startsWith(matrix.kind, 'a72') && '-mcpu=cortex-a72' || '-msse4.1' }} ${{ contains(matrix.kind, 'sanitized') && '-O1 -g -fno-var-tracking-assignments -fsanitize=address,undefined -fno-sanitize-recover=undefined' || '-O3' }}"
         run: |
           mkdir -p build
           printf '%s\n' src/{model,exact,engine,lazy,detect,gate,tokens,float32}.cpp tests/test_{engine,picture,layers,kernels}.cpp | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
