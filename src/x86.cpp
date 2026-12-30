@@ -8,7 +8,7 @@
 namespace rpy {
 namespace {
 #define RPY_IN inline __attribute__((always_inline))
-#define RPY_IN_LAMBDA __attribute__((always_inline))
+#define RPY_IN_LAMBDA __attribute__((always_inline))   // everywhere: put in later, a lambda makes GCC keep the sums it uses in memory
 RPY_IN V load(const f16* p) { return vld1q_f16(p); }
 RPY_IN V fma(V a, V b, V c) { return vfmaq_f16(c, a, b); }        // a b + c
 RPY_IN V fnma(V a, V b, V c) { return vfmsq_f16(c, a, b); }      // c - a b
@@ -31,20 +31,20 @@ template <int N, class F> RPY_IN void times(F&& f) {        // f(0) ... f(N - 1)
 enum Begin { BIAS, PLAIN, PLUS };
 template <int T, int N, Begin B, int A> void gemm_block(const f16* const* rows, size_t all_rows, size_t ks, size_t k8, const f16* w, f16* out, size_t step, V floor) {
     V sum[T][N];
-    times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = all(0); }); });
+    times<T>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = all(0); }); });
     const f16* const bias = w;
     if (B == BIAS) w += 8 * N;
     for (size_t s = 0; s < ks; s++, rows += all_rows) {
         const f16* p[T];
-        times<T>([&](auto t) { p[t] = rows[t]; });
+        times<T>([&](auto t) RPY_IN_LAMBDA { p[t] = rows[t]; });
         for (size_t c = 0; c < 8 * k8; c++, w += 8 * N) {
             V v[N];                     // SSE has no registers left to keep them in
-            if (kSums == 12) times<N>([&](auto j) { v[j] = load(w + 8 * j); });
-            times<T>([&](auto t) { const V x = all(*(p[t] + c)); times<N>([&](auto j) { sum[t][j] = fma(x, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
+            if (kSums == 12) times<N>([&](auto j) RPY_IN_LAMBDA { v[j] = load(w + 8 * j); });
+            times<T>([&](auto t) RPY_IN_LAMBDA { const V x = all(*(p[t] + c)); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = fma(x, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
         }
     }
-    times<T>([&](auto t) {
-        times<N>([&](auto j) {
+    times<T>([&](auto t) RPY_IN_LAMBDA {
+        times<N>([&](auto j) RPY_IN_LAMBDA {
             V v = sum[t][j];
             if (B == BIAS) v = vaddq_f16(v, load(bias + 8 * j));
             if (B == PLUS) v = vaddq_f16(v, load(rows[t] + 8 * j));
@@ -61,13 +61,13 @@ template <int T, int N, Begin B, int A, int F = 0, int M = T> void gemm(const f1
 
 template <int T, int N> void wino_block(const f16* x, const f16* w, f16* y, size_t k, size_t tile) {
     V sum[T][N];
-    times<T>([&](auto t) { times<N>([&](auto j) { sum[t][j] = all(0); }); });
+    times<T>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = all(0); }); });
     for (size_t c = 0; c < k; c++, w += 8 * N) {
         V v[N];
-        if (kSums == 12) times<N>([&](auto j) { v[j] = load(w + 8 * j); });
-        times<T>([&](auto t) { const V a = all(*(x + t * tile + c)); times<N>([&](auto j) { sum[t][j] = fma(a, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
+        if (kSums == 12) times<N>([&](auto j) RPY_IN_LAMBDA { v[j] = load(w + 8 * j); });
+        times<T>([&](auto t) RPY_IN_LAMBDA { const V a = all(*(x + t * tile + c)); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = fma(a, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
     }
-    times<T>([&](auto t) { times<N>([&](auto j) { vst1q_f16(y + (t * N + j) * 8, sum[t][j]); }); });
+    times<T>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { vst1q_f16(y + (t * N + j) * 8, sum[t][j]); }); });
 }
 template <int T, int N> void wino_tiles(const f16* x, const f16* w, f16* y, size_t k) {
     if constexpr (T * N > kSums) wino_tiles<(T + 1) / 2, N>(x, w, y, k), wino_tiles<T / 2, N>(x + (T + 1) / 2 * k, w, y + (T + 1) / 2 * N * 8, k);
@@ -83,14 +83,14 @@ template <int T, int N> void wino_mul(const f16* x, const f16* w, f16* y, size_t
 // of Winograd tiles, GCC kept the sums in memory.
 template <int T, int N, int A, bool B, int F, int M> __attribute__((noinline)) void pairs_block(const int16_t* const* rows, size_t ks, size_t k, const int16_t* q, const f16* scale, const f16* bias, f16* out, size_t step, f16 floor, f16 unit) {
     Sums sum[M][N];
-    times<M>([&](auto t) { times<N>([&](auto j) { sum[t][j] = no_sums(); }); });
+    times<M>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = no_sums(); }); });
     for (size_t s = 0; s < ks; s++) {
         const int16_t* p[M];
-        times<M>([&](auto t) { p[t] = rows[s * T + F + t]; });
+        times<M>([&](auto t) RPY_IN_LAMBDA { p[t] = rows[s * T + F + t]; });
         for (size_t c = 0; c < k; c += 2, q += 16 * N)
-            times<M>([&](auto t) { const Sums x = two_values(p[t] + c); times<N>([&](auto j) { sum[t][j] = add_products(sum[t][j], x, q + 16 * j); }); });
+            times<M>([&](auto t) RPY_IN_LAMBDA { const Sums x = two_values(p[t] + c); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = add_products(sum[t][j], x, q + 16 * j); }); });
     }
-    times<M>([&](auto t) { times<N>([&](auto j) {
+    times<M>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA {
         const V s = vmulq_f16(load(scale + 8 * j), all(unit)), v = as_floats(sum[t][j]);
         vst1q_f16(reinterpret_cast<f16*>(reinterpret_cast<char*>(out) + (F + t) * step) + 8 * j, B ? activate<A>(fma(v, s, load(bias + 8 * j)), all(floor)) : vmulq_f16(v, s));
     }); });
@@ -143,9 +143,9 @@ template <int A, bool P> void wino_out(const f16* in, const WinoOut* s, const f1
     for (size_t t = 0; t < s->tiles; t++, y += 4 * column, plus += P ? 4 * plus_column : 0)
         for (size_t v = 0; v < 8 * s->vectors; v += 8, in += 8) {
             V half[6][4];
-            times<6>([&](auto r) { four([&](int c) RPY_IN_LAMBDA { return load(in + size_t(6 * r + c) * step); }, [&](int c, V x) RPY_IN_LAMBDA { half[r][c] = x; }); });
+            times<6>([&](auto r) RPY_IN_LAMBDA { four([&](int c) RPY_IN_LAMBDA { return load(in + size_t(6 * r + c) * step); }, [&](int c, V x) RPY_IN_LAMBDA { half[r][c] = x; }); });
             const V b = load(bias + v);
-            times<4>([&](auto c) {
+            times<4>([&](auto c) RPY_IN_LAMBDA {
                 four([&](int r) RPY_IN_LAMBDA { return half[r][c]; }, [&](int r, V x) RPY_IN_LAMBDA {
                     x = activate<A>(fma(x, all(power(r + c)), b), floor);
                     if (P) x = vaddq_f16(x, load(plus + size_t(r) * plus_row + size_t(c) * plus_column + v));
@@ -158,22 +158,22 @@ template <int A, bool P> void wino_out(const f16* in, const WinoOut* s, const f1
 // ---- depthwise ----
 template <int K, int S, int P, int A> RPY_IN void depthwise_block(const f16* const* p, const size_t* steps, const f16* w, f16* out, size_t out_step, V floor) {
     V sum[P];
-    times<P>([&](auto i) { sum[i] = load(w + K * K * 8); });
-    times<K>([&](auto r) {              // every input is loaded once, for all pixels that need it
+    times<P>([&](auto i) RPY_IN_LAMBDA { sum[i] = load(w + K * K * 8); });
+    times<K>([&](auto r) RPY_IN_LAMBDA {              // every input is loaded once, for all pixels that need it
         const size_t s = steps[r];
         const f16* q = p[r];
         V v[K];
-        times<K>([&](auto c) { v[c] = load(w + (r * K + c) * 8); });
-        times<(P - 1) * S + K>([&](auto column) {
+        times<K>([&](auto c) RPY_IN_LAMBDA { v[c] = load(w + (r * K + c) * 8); });
+        times<(P - 1) * S + K>([&](auto column) RPY_IN_LAMBDA {
             const V x = load(q);
             q += s;
-            times<K>([&](auto c) {
+            times<K>([&](auto c) RPY_IN_LAMBDA {
                 constexpr int from = decltype(column)::value - decltype(c)::value;
                 if constexpr (from >= 0 && from % S == 0 && from / S < P) sum[from / S] = fma(x, v[c], sum[from / S]);
             });
         });
     });
-    times<P>([&](auto i) { vst1q_f16(out + i * out_step, activate<A>(sum[i], floor)); });
+    times<P>([&](auto i) RPY_IN_LAMBDA { vst1q_f16(out + i * out_step, activate<A>(sum[i], floor)); });
 }
 template <int K, int S, int A> void depthwise_row(const f16* const* rows, const f16* w, f16* out, size_t, size_t out_step, size_t n, const size_t* row_step, f16 least) {
     const f16* p[K];
@@ -233,13 +233,13 @@ void rpy_wino_in(const WinoIn* s, f16* out) {
             f16 *const old = carry + v * 24 * 8, *const kept = old + other, *const to = out + t * tile + v * 8;
             const size_t from = 4 * t * column + 8 * v;
             V x[4][6];
-            times<4>([&](auto c) {
+            times<4>([&](auto c) RPY_IN_LAMBDA {
                 six([&](int r) RPY_IN_LAMBDA { return load(s->rows[r] + from + c * column); }, [&](int f, V y) RPY_IN_LAMBDA {
                     x[c][f] = y;
                     if (c >= 2) vst1q_f16(kept + ((c - 2) * 6 + f) * 8, y);
                 });
             });
-            times<6>([&](auto r) {
+            times<6>([&](auto r) RPY_IN_LAMBDA {
                 six([&](int c) RPY_IN_LAMBDA { return c < 2 ? load(old + (6 * c + r) * 8) : x[c - 2][r]; }, [&](int f, V y) RPY_IN_LAMBDA { vst1q_f16(to + size_t(6 * r + f) * step, y); });
             });
         }
