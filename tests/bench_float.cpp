@@ -1,4 +1,4 @@
-// Time of single convolutions with floats on one core: bench_float; tests/bench_float.py measures the same layers in ONNX Runtime.
+// Time of single convolutions with floats and with integers (16 bits; 8 on Arm without fp16, except Winograd) on one core: bench_float; tests/bench_float.py measures the same layers in ONNX Runtime.
 #include <chrono>
 #include <cstdio>
 #include <random>
@@ -15,7 +15,7 @@ int main() {
     const FlushSubnormals zero;
     std::mt19937 rng(1);
     std::uniform_real_distribution<float> d(-1, 1);
-    printf("%-32s %9s %9s %9s\n", "layer, SiLU behind it", "float ms", "16 bit ms", "faster");
+    printf("%-32s %9s %9s %9s\n", "layer, SiLU behind it", "float ms", "integers", "faster");
     for (auto [c, o, h, k, s, dw] : {std::tuple{64, 64, 80, 1, 1, false}, {128, 128, 40, 1, 1, false}, {256, 256, 20, 1, 1, false}, {64, 128, 80, 3, 2, false}, {32, 32, 80, 3, 1, false},
                                      {64, 64, 80, 3, 1, false}, {128, 128, 40, 3, 1, false}, {128, 128, 40, 3, 1, true}, {128, 128, 40, 5, 1, true}}) {
         const int out = (h + s - 1) / s, k2 = k * k;
@@ -31,8 +31,21 @@ int main() {
         for (int g = 0; g < o && !dw; g += 16) {
             auto weight = [](int q, int i) { return float((q * 31 + i * 17) % 64 - 32) / 512; };
             if (wino) for (int f = 0; f < 36; f++) pack_wino_dot(pairs + size_t(36) * (c / 2 + 1) * g + size_t(f) * (c / 2 + 1) * 16, 16, c, weight);
+#ifdef __aarch64__
+            else pack_bytes(pairs + 2 * c + size_t(g) * (2 + k2 * c / 4), 16, k2 * c, [&](int q, int i) { return weight(q, i) * 512; }, [](int) { return 0; }, [](int) { return 1e-4f; });
+#else
             else pack_pairs(pairs + size_t(g) * (2 + k2 * c / 2), 16, k2 * c, weight, [](int) { return 0; });
+#endif
         }
+#ifdef __aarch64__
+        const std::vector<float> inv(size_t(c), 100.f), offset(size_t(c), -3.f);
+        if (!wino && !dw) pack_byte_scales(inv.data(), offset.data(), c, pairs);
+#endif
+#ifdef __aarch64__
+        const auto integers = conv_bytes;
+#else
+        const auto integers = conv_pairs;
+#endif
         double times[2] = {1e9, 1e9};
         for (int r = 0; r < 80; r++) {
             const bool two = r % 2;
@@ -41,7 +54,7 @@ int main() {
             const auto t = std::chrono::steady_clock::now();
             if (dw) depthwise(x, y, k, s, w, SILU, 0, out);
             else if (wino) conv_wino(x, y, two ? pairs : w, b, nullptr, SILU, 0, out / 4, two ? store : buf, two);
-            else for (int a = 0; a < out; a += 4) two ? conv_pairs(x, y, k, s, k / 2, pairs, SILU, a * out, (a + 4) * out, store) : conv_direct(x, y, k, s, k / 2, w, SILU, a * out, (a + 4) * out);
+            else for (int a = 0; a < out; a += 4) two ? integers(x, y, k, s, k / 2, pairs, SILU, a * out, (a + 4) * out, store) : conv_direct(x, y, k, s, k / 2, w, SILU, a * out, (a + 4) * out);
             best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
         }
         char name[64];

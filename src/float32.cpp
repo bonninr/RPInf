@@ -6,6 +6,10 @@
 #include "layers.h"
 
 namespace rpy {
+#ifdef __aarch64__
+using SumsFn = void (*)(const void* const* rows, size_t rows_step, size_t ks, size_t k, const void* w, void* sums);
+extern "C" const SumsFn rpy_floats_sums[2][8], rpy_bytes_sums[2][4];       // [16 outputs, 8 outputs][pixels - 1], see kernels/a72.py
+#endif
 namespace {
 #define RPY_IN inline __attribute__((always_inline))
 #define RPY_IN_LAMBDA __attribute__((always_inline))
@@ -34,6 +38,11 @@ template <int T, int N, Begin B, int A> void gemm_block(const f16* const* rows, 
     times<T>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = all(0); }); });
     const f16* const bias = w;
     if (B == BIAS) w += 8 * N;
+#ifdef __aarch64__
+    alignas(16) f16 sums[T * N * 8];
+    rpy_floats_sums[N == 1][T - 1](reinterpret_cast<const void* const*>(rows), all_rows * 8, ks, 8 * k8, w, sums), rows += ks * all_rows;
+    times<T>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = load(sums + (t * N + j) * 8); }); });
+#else
     for (size_t s = 0; s < ks; s++, rows += all_rows) {
         const f16* p[T];
         times<T>([&](auto t) RPY_IN_LAMBDA { p[t] = rows[t]; });
@@ -43,6 +52,7 @@ template <int T, int N, Begin B, int A> void gemm_block(const f16* const* rows, 
             times<T>([&](auto t) RPY_IN_LAMBDA { const V x = all(*(p[t] + c)); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = fma(x, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
         }
     }
+#endif
     times<T>([&](auto t) RPY_IN_LAMBDA {
         times<N>([&](auto j) RPY_IN_LAMBDA {
             V v = sum[t][j];
@@ -60,6 +70,11 @@ template <int T, int N, Begin B, int A, int F = 0, int M = T> void gemm(const f1
 }
 
 template <int T, int N> void wino_block(const f16* x, const f16* w, f16* y, size_t k, size_t tile) {
+#ifdef __aarch64__
+    const void* rows[T];
+    for (size_t t = 0; t < T; t++) rows[t] = x + t * tile;
+    rpy_floats_sums[N == 1][T - 1](rows, 0, 1, k, w, y);
+#else
     V sum[T][N];
     times<T>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = all(0); }); });
     for (size_t c = 0; c < k; c++, w += 8 * N) {
@@ -68,9 +83,10 @@ template <int T, int N> void wino_block(const f16* x, const f16* w, f16* y, size
         times<T>([&](auto t) RPY_IN_LAMBDA { const V a = all(*(x + t * tile + c)); times<N>([&](auto j) RPY_IN_LAMBDA { sum[t][j] = fma(a, kSums == 12 ? v[j] : load(w + 8 * j), sum[t][j]); }); });
     }
     times<T>([&](auto t) RPY_IN_LAMBDA { times<N>([&](auto j) RPY_IN_LAMBDA { vst1q_f16(y + (t * N + j) * 8, sum[t][j]); }); });
+#endif
 }
 template <int T, int N> void wino_tiles(const f16* x, const f16* w, f16* y, size_t k) {
-    if constexpr (T * N > kSums) wino_tiles<(T + 1) / 2, N>(x, w, y, k), wino_tiles<T / 2, N>(x + (T + 1) / 2 * k, w, y + (T + 1) / 2 * N * 8, k);
+    if constexpr (T * N > kSums || T > 8) wino_tiles<(T + 1) / 2, N>(x, w, y, k), wino_tiles<T / 2, N>(x + (T + 1) / 2 * k, w, y + (T + 1) / 2 * N * 8, k);
     else wino_block<T, N>(x, w, y, k, k);
 }
 template <int T, int N> void wino_mul(const f16* x, const f16* w, f16* y, size_t k_bytes, size_t step_bytes, size_t n) {
@@ -114,6 +130,25 @@ template <int T, int N> void wino_pairs(const int8_t* x, const void* weights, f1
         pairs_parts<T, N, NONE, false>(rows, 1, k, reinterpret_cast<const int16_t*>(w + 8 * N), w, nullptr, y, 8 * N * sizeof(f16), 0, scales[f]);
     }
 }
+
+#ifdef __aarch64__
+// ---- products of 8-bit integers, see src/nhwc.h ----
+// Two products fit into 16 bits as long as no weight is -128; then pairs of them are added to the sums.
+template <int T, int N, int A> void bytes_block(const int8_t* const* rows, size_t ks, size_t k, const f16* w, void* out, size_t step, f16 floor, const int32_t* const* start) {
+    constexpr size_t n = 8 * N;
+    alignas(16) int32_t sums[T * n] = {};
+    if (start) for (size_t t = 0; t < T; t++) memcpy(sums + t * n, start[t], n * 4);
+    rpy_bytes_sums[N == 1][T - 1](reinterpret_cast<const void* const*>(rows), T * 8, ks, k, w + 2 * n, sums);
+    for (size_t t = 0; t < T; t++) {
+        char* const to = static_cast<char*>(out) + t * step;
+        if constexpr (A == BYTE_SUMS) memcpy(to, sums + t * n, n * 4);
+        else for (size_t j = 0; j < n; j += 8) {
+            const int32_t* const s = sums + t * n + j;
+            vst1q_f16(reinterpret_cast<f16*>(to) + j, activate<A>(fma({vcvtq_f32_s32(vld1q_s32(s)), vcvtq_f32_s32(vld1q_s32(s + 4))}, load(w + n + j), load(w + j)), all(floor)));
+        }
+    }
+}
+#endif
 
 // ---- transforms, see wino_six and wino_out in kernels/neon.py ----
 constexpr float a1 = 0.75f, b1 = 1.5f, a2 = a1 * a1, b2 = b1 * b1;
@@ -199,6 +234,16 @@ WinoMul* const rpy_wino_mul_table[2][kTiles] = {MUL(2), MUL(1)};
 const PairFn rpy_pairs_table[6][kRun] = {PAIRS(2, NONE), PAIRS(1, NONE), PAIRS(2, SILU), PAIRS(1, SILU), PAIRS(2, RELU), PAIRS(1, RELU)};
 #define DOT(N) {wino_pairs<1, N>, wino_pairs<2, N>, wino_pairs<3, N>, wino_pairs<4, N>, wino_pairs<5, N>, wino_pairs<6, N>, wino_pairs<7, N>, wino_pairs<8, N>, wino_pairs<9, N>, wino_pairs<10, N>, wino_pairs<11, N>, wino_pairs<12, N>}
 WinoDot* const rpy_wino_dot_table[2][RPY_DOT_TILES] = {DOT(2), DOT(1)};
+#ifdef __aarch64__
+#define BYTES(N, A) {bytes_block<1, N, A>, bytes_block<2, N, A>, bytes_block<3, N, A>, bytes_block<4, N, A>}
+const BytesFn rpy_bytes_table[4][2][kBytesRun] = {{BYTES(2, NONE), BYTES(1, NONE)}, {BYTES(2, SILU), BYTES(1, SILU)}, {BYTES(2, RELU), BYTES(1, RELU)}, {BYTES(2, BYTE_SUMS), BYTES(1, BYTE_SUMS)}};
+void rpy_to_bytes(const f16* x, int8_t* q, size_t pixels, size_t vectors, size_t step, const f16* scales) {
+    for (; pixels--; x += step) for (size_t v = 0; v < vectors; v++, q += 8) {
+        const V a = fma(load(x + 8 * v), load(scales + 16 * v + 8), load(scales + 16 * v));
+        vst1_s8(q, vqmovn_s16(vqmovn_high_s32(vqmovn_s32(vcvtnq_s32_f32(a.l)), vcvtnq_s32_f32(a.h))));
+    }
+}
+#endif
 f16 rpy_largest(const f16* x, size_t pixels, size_t vectors, size_t step) {
     V top = all(0);
     for (; pixels--; x += step) for (size_t v = 0; v < 8 * vectors; v += 8) top = vmaxq_f16(top, vabsq_f16(load(x + v)));

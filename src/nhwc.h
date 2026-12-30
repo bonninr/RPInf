@@ -641,5 +641,100 @@ template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& 
         }
     }
 }
+#ifdef __aarch64__
+// ---- products of 8-bit integers without sdot: twice as many as with floats on a Cortex-A72 ----
+// Weights and scales are those of the model file, as on processors with fp16: input channel i is q = round(x inv + zero), and an output is unit * sum of
+// w (q - zero) + bias. Maps stay in floats. Weights of a group of n outputs with k inputs: [biases][units][k / 4][8 outputs][2 x 8 x 2 inputs]
+constexpr int kBytesRun = 4;                            // pixels of a product
+enum BytesKind { BYTE_SUMS = 3 };                       // instead of an activation: stores the sums
+using BytesFn = void (*)(const int8_t* const* rows, size_t ks, size_t k, const f16* w, void* out, size_t os_bytes, f16 floor, const int32_t* const* start);
+extern "C" const BytesFn rpy_bytes_table[4][2][kBytesRun];      // [none, SiLU, ReLU, sums] x [16 outputs, 8 outputs] x [pixels - 1]; start: what the sums begin with, or null
+extern "C" void rpy_to_bytes(const f16* x, int8_t* q, size_t pixels, size_t vectors, size_t step, const f16* scales);      // scales: 8 x zero, 8 x inv
+inline size_t bytes_size(int k, int n) { return size_t(n) * size_t(2 + k / 4); }
+inline void pack_byte_scales(const float* inv, const float* zero, int c, f16* d) {
+    for (int i = 0; i < round_up(c, 8); i++) d[i / 8 * 16 + i % 8] = i < c ? zero[i] : 0, d[i / 8 * 16 + 8 + i % 8] = i < c ? inv[i] : 0;
+}
+template <class W, class B, class U> void pack_bytes(f16* d, int n, int k, W&& weight, B&& bias, U&& unit) {
+    int8_t* const q = reinterpret_cast<int8_t*>(d + 2 * n);
+    for (int o = 0; o < n; o++) {
+        d[o] = f16(bias(o)), d[n + o] = f16(unit(o));
+        for (int i = 0; i < k; i++) q[i / 4 * 4 * n + o / 8 * 32 + i % 4 / 2 * 16 + o % 8 * 2 + i % 2] = int8_t(weight(o, i));
+    }
+}
+
+// Output pixels [n0, n1) of a 1 x 1 or 3 x 3 convolution. Weights: scales, then the groups. buf: as in conv_pairs.
+inline size_t bytes_scratch(int c, int w, int k, int rows) { return size_t(round_up(c, 8)) * (k == 1 ? 128 : size_t(rows) * size_t(w) + 1) / 4 + 64; }
+inline void conv_bytes(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1, f16* buf) {
+    const int ks = k * k, K = round_up(x.c, 8), O = round_up(y.c, 8), fresh = (k == 1 ? 1 : s * s) * K;
+    const int NB = std::clamp(16384 / fresh / kBytesRun * kBytesRun, kBytesRun, 128);
+    int8_t* const q = reinterpret_cast<int8_t*>(buf);
+    const int8_t *rows[128 * 9], *zero = nullptr;
+    const size_t row = size_t(x.w) * size_t(K);
+    int first = 0;
+    if (k > 1) {
+        first = std::max(0, n0 / y.w * s - pad);
+        const int end = std::min(x.h, (n1 - 1) / y.w * s - pad + k);
+        for (int r = first; r < end; r++) rpy_to_bytes(x.row(r), q + size_t(r - first) * row, size_t(x.w), size_t(K / 8), size_t(x.cs), w);
+        int8_t* const z = q + size_t(std::max(0, end - first)) * row;
+        rpy_to_bytes(kZeros, z, 1, size_t(K / 8), 0, w), zero = z;
+    }
+    for (int b = n0; b < n1; b += NB) {
+        const int e = std::min(n1, b + NB);
+        if (k == 1) rpy_to_bytes(x.p + size_t(b) * x.cs, q, size_t(e - b), size_t(K / 8), size_t(x.cs), w);
+        const int8_t** r = rows;
+        for (int g = b, T; g < e; g += T, r += ks * T) {
+            T = std::min(kBytesRun, e - g);
+            for (int t = 0; t < T; t++) {
+                if (k == 1) { r[t] = q + size_t(g + t - b) * size_t(K); continue; }
+                const int oy = (g + t) / y.w * s - pad, ox = (g + t) % y.w * s - pad;
+                for (int i = 0; i < ks; i++) {
+                    const int iy = oy + i / k, ix = ox + i % k;
+                    r[i * T + t] = iy >= 0 && iy < x.h && ix >= 0 && ix < x.w ? q + size_t(iy - first) * row + size_t(ix) * size_t(K) : zero;
+                }
+            }
+        }
+        const f16* wg = w + 2 * K;
+        for (int o = 0, n; o < O; o += n) {
+            n = O - o <= 8 ? 8 : 16, r = rows;
+            for (int g = b, T; g < e; g += T, r += ks * T) {
+                T = std::min(kBytesRun, e - g);
+                rpy_bytes_table[act][n == 8][T - 1](r, size_t(ks), size_t(K), wg, y.p + size_t(g) * y.cs + o, size_t(y.cs) * kSize, act.floor, nullptr);
+            }
+            wg += bytes_size(ks * K, n);
+        }
+    }
+}
+
+// Rows [r0, r1), both even, of a 1 x 1 convolution of the concatenation of x and u upsampled by 2, see conv_upsample. Weights: scales of x, scales of u,
+// groups for u, whose biases do not count, groups for x.
+inline size_t bytes_upsample_scratch(int cx, int cu, int w) { return size_t(w / 2 + 1) * 16 + (size_t(w / 2 + 1) * size_t(round_up(cu, 8)) + size_t(2 * w) * size_t(round_up(cx, 8))) / 4 + 64; }
+inline void conv_bytes_upsample(const Map& x, const Map& u, const Map& y, const f16* w, Act act, int r0, int r1, f16* buf) {
+    const int K = round_up(x.c, 8), U = round_up(u.c, 8), O = round_up(y.c, 8);
+    int32_t* const sums = reinterpret_cast<int32_t*>(buf);
+    int8_t *const qu = reinterpret_cast<int8_t*>(sums + size_t(u.w) * 16), *const qx = qu + size_t(u.w) * size_t(U);
+    const f16 *const first = w + 2 * (K + U);
+    for (int r = r0; r < r1; r += 2) {
+        rpy_to_bytes(u.p + size_t(r / 2) * u.w * u.cs, qu, size_t(u.w), size_t(U / 8), size_t(u.cs), w + 2 * K);
+        rpy_to_bytes(x.p + size_t(r) * x.w * x.cs, qx, size_t(2 * x.w), size_t(K / 8), size_t(x.cs), w);
+        const f16 *wu = first, *wx = first + size_t(O) * size_t(2 + U / 4);
+        for (int o = 0, n; o < O; o += n) {
+            n = O - o <= 8 ? 8 : 16;
+            const int8_t* in[kBytesRun];
+            for (int i = 0, T; i < u.w; i += T) {
+                T = std::min(kBytesRun, u.w - i);
+                for (int t = 0; t < T; t++) in[t] = qu + size_t(i + t) * size_t(U);
+                rpy_bytes_table[BYTE_SUMS][n == 8][T - 1](in, 1, size_t(U), wu, sums + i * n, size_t(n) * 4, 0, nullptr);
+            }
+            for (int j = 0; j < 2; j++) for (int i = 0, T; i < y.w; i += T) {
+                T = std::min(kBytesRun, y.w - i);
+                const int32_t* start[kBytesRun];
+                for (int t = 0; t < T; t++) in[t] = qx + (size_t(j) * x.w + size_t(i + t)) * size_t(K), start[t] = sums + (i + t) / 2 * n;
+                rpy_bytes_table[act][n == 8][T - 1](in, 1, size_t(K), wx, y.p + (size_t(r + j) * y.w + size_t(i)) * y.cs + o, size_t(y.cs) * kSize, act.floor, start);
+            }
+            wu += bytes_size(U, n), wx += bytes_size(K, n);
+        }
+    }
+}
+#endif
 #endif
 }  // namespace rpy

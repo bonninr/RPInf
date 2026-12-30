@@ -37,11 +37,14 @@ Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, boo
     std::vector<float> w = read(path);
     if (std::any_of(ops_.begin(), ops_.end(), is_wide)) throw std::runtime_error("this file has its weights in fp32: it is only a reference for tests/precision.cpp");
 #ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-    for (auto& o : ops_) if (!is_token(o) && o.in0) o.quant = ~0u;    // files with 8-bit forms have the exact weights too, and products of 16-bit integers need no other form
+    // Files with 8-bit forms have the exact weights too. Products of 16-bit integers need no other form; without them 8 bits pay where there is no Winograd.
+    for (auto& o : ops_) if (!is_token(o) && o.in0 && (kPairs || (o.k == 3 && o.s == 1 && o.pad == 1))) o.quant = ~0u;
 #endif
     prepare_attention();
     prepare_tokens();
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     if (stream) join();
+#endif
     if (!keep) narrow(w);
     defer(lazy);
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
@@ -67,6 +70,10 @@ Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, boo
         w_off_.push_back(n);
         if (is_token(o)) { n += token_weights(o); continue; }
         const size_t K = size_t(round_up(int(t_[o.in0].c), 8) + (is_up(o) ? round_up(int(t_[o.in1].c), 8) : 0)), O = size_t(round_up(int(t_[o.out].c), 8));
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+        if (is_dot(o) && o.in0) n += 2 * K + O * 4 + K * o.k * o.k * O / 4;
+        else
+#endif
         if (is_dot(o)) n += 2 * K + O * (24 + std::max(K, size_t(4)) * o.k * o.k) / 2;
         else if (o.type == CONV) n += (is_wino(o) ? wino_weights(w_off_.size() - 1) : K * o.k * o.k * O) + O + (scales_[t_[o.out].buf].empty() ? 0 : 2 * O);
         if (o.type == DWCONV) n += K * (o.k * o.k + 1);
@@ -170,7 +177,9 @@ void Engine::keep_bytes(const float* values) {
             }
         }
     }
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     for (size_t b = 0; b < bufs_.size(); b++) if (!no[b]) scales_[b] = found[b];
+#endif
 }
 
 // Size of the transformed weights of a Winograd layer; its biases follow.
@@ -220,11 +229,35 @@ void Engine::pack_dot(size_t i, const float* values) {
     groups(wu, U, [&](int j) { return std::pair{j < u ? c + j : all, 0}; }, wx);
 }
 #else
-// Only the first layer comes here: runs of pixels as conv_dot_rgb wants them.
+// The first layer: runs of pixels as conv_dot_rgb wants them. Others: 8-bit forms, for conv_bytes.
 void Engine::pack_dot(size_t i, const float* values) {
     const Op& o = ops_[i];
     f16* d = w_ + w_off_[i];
     const int n = int(t_[o.out].c), k = int(o.k), run = rgb_run(k);
+#ifdef __aarch64__
+    if (o.in0) {
+        const int c = int(t_[o.in0].c), u = is_up(o) ? int(t_[o.in1].c) : 0, all = c + u, kk = k * k, O = round_up(n, 8);
+        const float *const inv = values + o.quant, *const zero = inv + all, *const out = zero + all;
+        const int8_t* const q8 = reinterpret_cast<const int8_t*>(out + 3 * n);
+        auto weight = [&](int q, int channel, int tap) { return int(q8[(size_t(q) * size_t(all) + size_t(channel)) * size_t(kk) + size_t(tap)]); };
+        auto groups = [&](int from, int channels) {     // these inputs, every channel of a pixel before the next pixel
+            const int K = round_up(channels, 8);
+            for (int g = 0, m; g < O; g += m) {
+                m = O - g <= 8 ? 8 : 16;
+                pack_bytes(d, m, kk * K, [&](int q, int j) { return g + q < n && j % K < channels ? weight(g + q, from + j % K, j / K) : 0; }, [&](int q) {
+                    if (g + q >= n) return 0.;
+                    double sum = 0;
+                    for (int j = 0; j < all; j++) for (int tap = 0; tap < kk; tap++) sum += double(weight(g + q, j, tap)) * double(zero[j]);
+                    return double(out[2 * n + g + q]) - double(out[g + q]) * sum;
+                }, [&](int q) { return g + q < n ? out[g + q] : 0.f; });
+                d += bytes_size(kk * K, m);
+            }
+        };
+        pack_byte_scales(inv, zero, c, d), d += 2 * round_up(c, 8);
+        if (u) pack_byte_scales(inv + c, zero + c, u, d), d += 2 * round_up(u, 8), groups(c, u);
+        return groups(0, c);
+    }
+#endif
     const float *const w = values + o.weights, *const b = w + size_t(n) * size_t(3 * k * k);
     for (int g = 0, m; g < round_up(n, 8); g += m) {
         m = round_up(n, 8) - g <= 8 ? 8 : 16;
@@ -539,7 +572,7 @@ void Engine::compute(const Task& t, const Map& y) const {
     case CONV:
         if (is_dot(o)) {
             const int k = int(o.k), s = int(o.s);
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+#ifdef __aarch64__
             if (o.in0 == 0)
 #endif
             {
@@ -551,6 +584,9 @@ void Engine::compute(const Task& t, const Map& y) const {
             else if (o.extra == UPSAMPLED) conv_dot_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(dot_upsample_scratch(x.c, int(t_[o.in1].c), y.w)));
             else if (k == 1) conv_dot1(x, y, w, act, r0 * y.w, r1 * y.w, scratch(dot1_scratch()));
             else conv_dot3(x, y, s, w, act, r0, r1, scratch(dot3_scratch(x.c, x.w)), o.extra == POOLED);
+#elif defined __aarch64__
+            else if (is_up(o)) conv_bytes_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(bytes_upsample_scratch(x.c, int(t_[o.in1].c), y.w)));
+            else conv_bytes(x, y, k, s, int(o.pad), w, act, r0 * y.w, r1 * y.w, scratch(bytes_scratch(x.c, x.w, k, (r1 - r0 - 1) * s + k)));
 #endif
         } else if (is_wino(o)) {
             const bool dot = wino_dot_[size_t(t.op)];

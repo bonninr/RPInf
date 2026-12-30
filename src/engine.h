@@ -53,7 +53,7 @@ public:
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     const char* arithmetic(size_t op) const { return wino_dot_[op] ? "8-bit Winograd" : is_dot(ops_[op]) || (is_token(ops_[op]) && layout(ops_[op]).products && ops_[op].quant != ~0u) ? "8 bits" : "fp16"; }
 #else
-    const char* arithmetic(size_t op) const { return is_dot(ops_[op]) ? "16 bits" : wino_dot_[op] ? "16-bit Winograd" : pairs_[op] ? "16 bits" : "fp32"; }
+    const char* arithmetic(size_t op) const { return is_dot(ops_[op]) ? ops_[op].in0 ? "8 bits" : "16 bits" : wino_dot_[op] ? "16-bit Winograd" : pairs_[op] ? "16 bits" : "fp32"; }
 #endif
     bool profile = false;
     // From now on run() computes only what changed since the last run: tiles whose input changed by more than epsilon steps of 8 bits. The

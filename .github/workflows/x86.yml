@@ -66,8 +66,16 @@ jobs:
           F: "-std=c++20 -Wall -Wextra -pthread -Isrc ${{ startsWith(matrix.kind, 'avx2') && '-mavx2 -mfma' || startsWith(matrix.kind, 'a72') && '-mcpu=cortex-a72' || '-msse4.1' }} ${{ contains(matrix.kind, 'sanitized') && '-O1 -g -fno-var-tracking-assignments -fsanitize=address,undefined -fno-sanitize-recover=undefined' || '-O3' }}"
         run: |
           mkdir -p build
-          printf '%s\n' src/{model,exact,engine,lazy,detect,gate,tokens,float32}.cpp tests/test_{engine,picture,layers,kernels}.cpp | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
+          python3 kernels/a72.py build/a72_kernels.S
+          s=(src/{model,exact,engine,lazy,detect,gate,tokens,float32}.cpp tests/test_{engine,picture,layers,kernels}.cpp)
+          case "$F" in *cortex-a72*) s+=(build/a72_kernels.S);; esac
+          printf '%s\n' "${s[@]}" | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
           printf '%s\n' engine picture layers kernels | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
+      - name: Inner loops on a model of the Cortex-A72
+        if: ${{ matrix.kind == 'a72' }}
+        run: |
+          m=$(ls /usr/bin/llvm-mca* | head -n 1) || { sudo apt-get install -yqq llvm > /dev/null; m=$(ls /usr/bin/llvm-mca* | head -n 1); }
+          python3 kernels/a72.py --model | "$m" -mtriple=aarch64 -mcpu=cortex-a72 -iterations=200 -instruction-info=0 | grep -E "Code Region|Total Cycles|Block RThroughput|IPC|uOps"
       - name: Test
         env:
           UBSAN_OPTIONS: print_stacktrace=1

@@ -95,6 +95,9 @@ void Engine::exec_some(const Task& t) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             else if (o.quant != ~0u) conv_dot1(x, y, w, act, p0, p1, scratch(dot1_scratch()));
 #else
+#ifdef __aarch64__
+            else if (is_dot(o)) conv_bytes(x, y, 1, 1, 0, w, act, p0, p1, scratch(bytes_scratch(x.c, x.w, 1, 1)));
+#endif
             else if (pairs_[size_t(t.op)]) conv_pairs(x, y, 1, 1, 0, w, act, p0, p1, scratch(pairs_scratch(x.c, x.w, 1, 1)));
 #endif
             else conv_direct(x, y, 1, 1, 0, w, act, p0, p1);
