@@ -4,6 +4,7 @@
 #include <immintrin.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace rpy {
 using f16 = float;
@@ -54,7 +55,7 @@ inline V two_to(V n) {
 struct Sums { __m128i l, h; };
 inline Sums no_sums() { return {_mm_setzero_si128(), _mm_setzero_si128()}; }
 inline void in_register(Sums& s) { asm("" : "+x"(s.l), "+x"(s.h)); }
-inline Sums two_values(const int16_t* p) { const __m128i a = _mm_castps_si128(_mm_load1_ps(reinterpret_cast<const float*>(p))); return {a, a}; }
+inline Sums two_values(const int16_t* p) { int v; memcpy(&v, p, 4); const __m128i a = _mm_set1_epi32(v); return {a, a}; }      // p may be odd: a pixel has three
 inline Sums add_products(Sums s, Sums x, const int16_t* w) {
     auto f = [&](__m128i a, __m128i b, const int16_t* q) { return _mm_add_epi32(a, _mm_madd_epi16(b, _mm_loadu_si128(reinterpret_cast<const __m128i*>(q)))); };
     return {f(s.l, x.l, w), f(s.h, x.h, w + 8)};

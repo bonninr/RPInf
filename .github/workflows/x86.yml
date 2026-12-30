@@ -75,3 +75,37 @@ jobs:
           printf '%s\n' "test_picture" "test_layers" ${{ endsWith(matrix.kind, 'sanitized') && '"test_engine 40 300 1 0" "test_engine 40 300 1 1000" "test_engine 40 300 1 2000"' || '"test_engine 100 1000 1 0" "test_engine 100 1000 1 1000" "test_engine 100 1000 1 2000"' }} |
             xargs -P4 -I{} sh -c 's=$(date +%s); if build/{} > "build/{}.txt" 2>&1; then r=passed; else r=FAILED; touch build/bad; fi; (echo "{}: $r after $(($(date +%s) - s)) s"; tail -n 14 "build/{}.txt" | cut -c1-700)'
           test ! -e build/bad
+  networks:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: networks
+          key: networks-1
+      - name: Export
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          python3 -m venv /tmp/e && /tmp/e/bin/pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu && /tmp/e/bin/pip install -q libreyolo==1.10.0 onnx
+          mkdir networks && cd networks
+          curl -sSfLO https://huggingface.co/LibreYOLO/LibreYOLO26n/resolve/main/LibreYOLO26n.pt -sSfLO https://huggingface.co/LibreYOLO/LibreYOLO9t/resolve/main/LibreYOLO9t.pt
+          curl -sSfL http://images.cocodataset.org/val2017/000000039769.jpg -o picture.jpg
+          for n in LibreYOLO26n LibreYOLO9t; do /tmp/e/bin/python -c "import sys; from libreyolo import LibreYOLO; LibreYOLO(sys.argv[1] + '.pt', device='cpu').export(format='onnx', output_path=sys.argv[1] + '.onnx')" $n; done
+          rm -f ./*.pt; ls -la
+      - name: Build
+        run: |
+          lscpu | grep -E "Model name|^CPU\(s\)|Thread|L2|L3"; grep -m1 -owE "avx512f|avx512_vnni|avx_vnni" /proc/cpuinfo | sort -u | xargs
+          python3 -m venv /tmp/v && /tmp/v/bin/pip install -q onnx onnxruntime openvino pillow numpy &
+          mkdir -p build
+          for k in avx2 sse; do for f in model exact engine lazy detect gate tokens x86; do echo "$k src/$f.cpp"; done; echo "$k tests/run_images.cpp"; done |
+            xargs -P4 -L1 sh -c 'case $0 in avx2) F="-mavx2 -mfma";; *) F=-msse4.1;; esac; mkdir -p build/$0; g++ -std=c++20 -O3 -pthread -Isrc $F -c $1 -o build/$0/$(basename $1).o'
+          for k in avx2 sse; do g++ -pthread build/$k/*.o -o networks/run_images-$k; done
+          wait
+          for n in LibreYOLO26n LibreYOLO9t; do /tmp/v/bin/python tools/convert.py networks/$n.onnx networks/$n.rpy; done
+      - name: Speed of whole networks
+        run: |
+          /tmp/v/bin/python tests/bench_networks.py networks networks/picture.jpg LibreYOLO26n LibreYOLO9t | tee build/log.txt
+          ! grep -q FAIL build/log.txt
