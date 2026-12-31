@@ -1,7 +1,10 @@
 // Runs that compute only what changed against full runs on the same mixed picture, map by map.
 // Usage: test_lazy MODEL FRAMES.rgb [EPSILON]: frames of the size of the network. Parts of one frame move over another one.
 // With 8-bit products in Winograd layers the rounding depends on which tiles are computed together: only built with -DRPY_DOT_TILES=1 the
-// results are equal bit by bit. The largest difference is printed in steps of 8 bits.
+// results are equal bit by bit, and so on x86 with -DRPY_FIXED_SCALE; without that x86 may differ by the rounding of 16-bit products.
+// The largest difference is printed in steps of 8 bits.
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +12,22 @@
 #include "engine.h"
 #include "layers.h"
 using namespace rpy;
+#if defined __aarch64__ || defined RPY_FIXED_SCALE
+constexpr bool kRounded = false;
+#else
+constexpr bool kRounded = true;
+#endif
+// Whether two results are the same, but for rounding where that is allowed.
+static bool same(const std::vector<Detection>& a, const std::vector<Detection>& b) {
+    if (a.size() != b.size()) return false;
+    if (!kRounded) return !memcmp(a.data(), b.data(), a.size() * sizeof a[0]);
+    for (auto& u : a) {                 // the order of equal scores may change
+        bool any = false;
+        for (auto& v : b) any |= u.cls == v.cls && std::fabs(u.score - v.score) < 0.01f && std::max({std::fabs(u.x0 - v.x0), std::fabs(u.y0 - v.y0), std::fabs(u.x1 - v.x1), std::fabs(u.y1 - v.y1)}) < 1;
+        if (!any) return false;
+    }
+    return true;
+}
 
 // Pictures that change completely give what a usual engine finds, in the pauses between two looks too; then a quiet scene is computed by tiles again.
 static size_t restless(const char* model, std::vector<uint8_t>& frames) {
@@ -28,7 +47,7 @@ static size_t restless(const char* model, std::vector<uint8_t>& frames) {
         if (a.share() < 1) continue;                // a mixture of pictures
         memcpy(b.input(), p, size);
         const auto& all = b.detect(0.1f);
-        whole++, wrong += found.size() != all.size() || memcmp(found.data(), all.data(), found.size() * sizeof found[0]);
+        whole++, wrong += !same(found, all);
     }
     const bool ok = !wrong && whole >= 24 && tiles >= 8;
     printf("%s restless pictures: %zu of %zu whole runs differ, %zu runs by tiles afterwards\n", ok ? "PASS" : "FAIL", wrong, whole, tiles);
@@ -60,7 +79,7 @@ int main(int argc, char** argv) {
             const auto found = a.detect(0.1f);
             memcpy(b.input(), a.seen(), p.size());
             const auto& all = b.detect(0.1f);
-            const bool same = found.size() == all.size() && !memcmp(found.data(), all.data(), found.size() * sizeof found[0]);
+            const bool same = ::same(found, all);
             printf("run %2d: %zu objects, %zu in a full run, %s\n", n, found.size(), all.size(), same ? "the same" : "not the same");
             if (!same) wrong++;
             continue;
@@ -89,7 +108,7 @@ int main(int argc, char** argv) {
         }
         printf("run %2d: %4.1f %% of the picture changed, %4.1f %% of the work; %zu of %zu values differ, first in layer %d, by %.3f on average and at most %.2f of 255 steps of the range\n",
                n, 100 * a.share(), 100 * a.left(), bad, values, first, sum / double(values), most);
-        wrong += bad, all += values;
+        wrong += kRounded ? sum / double(values) > 0.05 || most > 5 : bad, all += values;
     }
     puts(wrong ? "DIFFERENT" : "PASS");
     return wrong != 0;

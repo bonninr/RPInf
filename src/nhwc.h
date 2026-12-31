@@ -529,6 +529,12 @@ constexpr bool kPairs = false;                          // but the Cortex-A72 do
 #else
 constexpr bool kPairs = true;
 #endif
+// The scale follows from the values that are computed together. Tests that compare runs bit by bit want a fixed one instead.
+#ifdef RPY_FIXED_SCALE
+inline float scale_top(float, float fixed) { return fixed; }
+#else
+inline float scale_top(float top, float) { return std::max(top, 1e-20f); }
+#endif
 template <class W> float pair_unit(int k, W&& w) {      // of one output with k inputs
     double sum = 0, most = 0;
     for (int i = 0; i < k; i++) sum += std::fabs(double(w(i))), most = std::max(most, std::fabs(double(w(i))));
@@ -553,9 +559,10 @@ extern "C" const PairFn rpy_pairs_table[6][kRun];      // [none, SiLU, ReLU] x [
 extern "C" f16 rpy_largest(const f16* x, size_t pixels, size_t vectors, size_t step);       // absolute value
 extern "C" void rpy_to_pairs(const f16* x, int16_t* q, size_t pixels, size_t vectors, size_t step, f16 scale);
 
-// Output pixels [n0, n1) as in conv_direct. buf: 1 x 1 convolutions take the pixels of a block, others all rows they read.
+// Output pixels [n0, n1) as in conv_direct; with c0 and c1, n0 and n1 at the begin of rows, only the columns [c0, c1). buf: 1 x 1 convolutions take the
+// pixels of a block, others all rows they read.
 inline size_t pairs_scratch(int c, int w, int k, int rows) { return size_t(round_up(c, 8)) * (k == 1 ? 128 : size_t(rows + 1) * size_t(w) + 1) / 2 + 64; }
-inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1, f16* buf) {
+inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1, f16* buf, int c0 = 0, int c1 = 1 << 30) {
     const int ks = k * k, K = round_up(x.c, 8), O = round_up(y.c, 8), fresh = (k == 1 ? 1 : s * s) * K * 2;
     const int NB = std::max(kRun, std::min(126, 16384 / fresh) / kRun * kRun);
     int16_t* const q = reinterpret_cast<int16_t*>(buf);
@@ -564,18 +571,24 @@ inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const 
     int first = 0, end = 0;
     float unit = 0;
     const int16_t* zero = nullptr;
-    auto scale = [&](float top) { top = std::max(top, 1e-20f), unit = top / kInput; return kInput / top; };
+    auto scale = [&](float top) {
+        top = scale_top(top, 64), unit = top / kInput;
+        return kInput / top;
+    };
+    c0 = std::max(c0, 0), c1 = std::min(c1, y.w);
     if (k > 1) {
+        const int left = std::max(0, c0 * s - pad), wide = std::min(x.w, (c1 - 1) * s - pad + k) - left;
         first = std::max(0, n0 / y.w * s - pad), end = std::min(x.h, (n1 - 1) / y.w * s - pad + k);
         float top = 0;
-        for (int r = first; r < end; r++) top = std::max(top, rpy_largest(x.row(r), size_t(x.w), size_t(K / 8), size_t(x.cs)));
+        for (int r = first; r < end; r++) top = std::max(top, rpy_largest(x.row(r) + ptrdiff_t(left) * x.cs, size_t(wide), size_t(K / 8), size_t(x.cs)));
         const float f = scale(top);
-        for (int r = first; r < end; r++) rpy_to_pairs(x.row(r), q + size_t(r - first) * row, size_t(x.w), size_t(K / 8), size_t(x.cs), f);
+        for (int r = first; r < end; r++) rpy_to_pairs(x.row(r) + ptrdiff_t(left) * x.cs, q + size_t(r - first) * row + size_t(left) * size_t(K), size_t(wide), size_t(K / 8), size_t(x.cs), f);
         int16_t* const z = q + size_t(end - first) * row;
         memset(z, 0, size_t(K) * 2), zero = z;
     }
-    for (int b = n0; b < n1; b += NB) {
-        const int e = std::min(n1, b + NB);
+    auto pixels = [&](int from, int to) {
+    for (int b = from; b < to; b += NB) {
+        const int e = std::min(to, b + NB);
         if (k == 1) {
             const f16* const p = x.p + size_t(b) * x.cs;
             rpy_to_pairs(p, q, size_t(e - b), size_t(K / 8), size_t(x.cs), scale(rpy_largest(p, size_t(e - b), size_t(K / 8), size_t(x.cs))));
@@ -600,6 +613,35 @@ inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const 
                 r += ks * T;
             }
             wg += pairs_size(ks * K, n);
+        }
+    }
+    };
+    if (c0 == 0 && c1 == y.w) return pixels(n0, n1);
+    for (int r = n0 / y.w; r < n1 / y.w; r++) pixels(r * y.w + c0, r * y.w + c1);
+}
+
+// Rows [r0, r1), both even, of a 1 x 1 convolution of the concatenation of x and u upsampled by 2, see conv_upsample. Weights: the groups for u with the
+// biases, then those for x without.
+inline size_t pairs_upsample_scratch(int cx, int cu, int w, int o) { return upsample_scratch(w, o) + std::max(pairs_scratch(cx, w, 1, 1), pairs_scratch(cu, w, 1, 1)); }
+inline void conv_pairs_upsample(const Map& x, const Map& u, const Map& y, const f16* w, Act act, int r0, int r1, f16* buf) {
+    const int O = round_up(y.c, 8);
+    const f16* const wx = w + size_t(O) * size_t(2 + round_up(u.c, 8) / 2);
+    f16* const more = buf + upsample_scratch(y.w, y.c);
+    const Silu silu;
+    const V floor = vdupq_n_f16(act.floor);
+    for (int r = r0; r < r1; r += 2) {
+        const Map row{u.p + size_t(r / 2) * u.w * u.cs, u.c, 1, u.w, u.cs}, P{buf, y.c, 1, u.w, O};
+        conv_pairs(row, P, 1, 1, 0, w, NONE, 0, u.w, more);
+        for (int j = r; j < r + 2; j++) {
+            conv_pairs(x, y, 1, 1, 0, wx, NONE, j * y.w, (j + 1) * y.w, more);
+            auto finish = [&](auto&& f) {
+                for (int i = 0; i < y.w; i++) {
+                    f16* const d = y.p + (size_t(j) * size_t(y.w) + size_t(i)) * size_t(y.cs);
+                    const f16* const p = buf + size_t(i / 2) * size_t(O);
+                    for (int c = 0; c < O; c += 8) vst1q_f16(d + c, f(vaddq_f16(vld1q_f16(d + c), vld1q_f16(p + c))));
+                }
+            };
+            if (act == SILU) finish(silu); else if (act == RELU) finish([&](V v) { return vmaxq_f16(v, floor); }); else finish([](V v) { return v; });
         }
     }
 }

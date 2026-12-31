@@ -1,6 +1,5 @@
 // Layers of transformer networks in the engine: what a model says about them, how they are cut into stripes and what those read.
 // The model file describes them in tools/detr.py and tools/dfine.py.
-#ifdef __aarch64__
 #include "tokens.h"
 
 #include <algorithm>
@@ -36,7 +35,12 @@ struct Engine::Parts : Layout {
 
 Engine::Parts Engine::parts(const Op& o) const {
     Parts q{layout(o)};
-    for (int i = 0; i < q.products; i++) q.p[i] = {q.k[i], q.n[i], q.dot, nullptr};
+#if defined __aarch64__
+    const bool dot = q.dot;
+#else
+    const bool dot = false;         // 8-bit weights take part in products of 16 bits
+#endif
+    for (int i = 0; i < q.products; i++) q.p[i] = {q.k[i], q.n[i], dot, nullptr};
     size_t at = q.norm ? up16(norm_size(q.norm)) : 0;
     q.scale_at = at, at += up16(size_t(q.scale));
     q.table_at = at, at += up16(q.halves ? q.table : q.table * 4 / kSize);
@@ -83,6 +87,22 @@ void Engine::pack_token(size_t i, const float* values) {
         const size_t k = size_t(p.k), n = size_t(p.n);
         const int O = round_up(p.n, 8);
         f16* d = const_cast<f16*>(p.w);
+#ifndef __aarch64__
+        std::vector<float> from(n * k), bias(n);
+        if (q.dot) {                                // back to floats; the bytes of the picture come in 256ths, without the scales of the file
+            const float *inv = v, *zero = v + k, *out = zero + k;
+            const int8_t* const w8 = reinterpret_cast<const int8_t*>(out + 3 * n);
+            for (size_t c = 0; c < n; c++) {
+                double sum = 0;
+                for (size_t in = 0; in < k; in++) from[c * k + in] = float(w8[c * k + in]) * out[c] * (o.type == PATCH ? 256 : inv[in]), sum += double(w8[c * k + in]) * double(zero[in]);
+                bias[c] = o.type == PATCH ? float(double(out[2 * n + c]) - double(out[c]) * sum) : out[2 * n + c];
+            }
+        } else from_halves(v + n, from.data(), n * k), memcpy(bias.data(), v, n * 4);
+        for (int g = 0, m; g < O; g += m, d += pairs_size(p.k, m)) {
+            m = O - g <= 8 ? 8 : 16;
+            pack_pairs(d, m, p.k, [&](int c, int in) { return size_t(g + c) < n ? from[size_t(g + c) * k + size_t(in)] : 0.f; }, [&](int c) { return size_t(g + c) < n ? bias[size_t(g + c)] : 0.f; });
+        }
+#else
         if (p.dot) {
             const float *inv = v, *zero = v + k, *out = zero + k;
             const int8_t* const from = reinterpret_cast<const int8_t*>(out + 3 * n);
@@ -117,6 +137,7 @@ void Engine::pack_token(size_t i, const float* values) {
                 for (size_t in = 0; in < k; in++) for (int c = 0; c < m; c++) *d++ = g + c < p.n ? from[size_t(g + c) * k + in] : f16(0);
             }
         }
+#endif
         v += q.values(p.k, p.n);
     }
 }
@@ -183,9 +204,9 @@ void Engine::exec_token(const Task& t) const {
     case PATCH: {
         static thread_local Input::Scratch rows;
         if (from_picture_) in_.start(rows);
-        const size_t K = size_t(q.p[0].k), line = size_t(3 * k), width = size_t(3 * width_);
-        f16* const buf = scratch(kProductScratch + (width + 96) / 2 + size_t(y.w) * K * 3 / 2 + 64);
-        int8_t *const row = reinterpret_cast<int8_t*>(buf + kProductScratch), *const patches = row + width + 96;
+        const size_t K = size_t(q.p[0].k), line = size_t(3 * k), width = size_t(3 * width_), first = product_scratch(q.p[0].k);
+        f16* const buf = scratch(first + (width + 96) / 2 + size_t(y.w) * K * 3 / 2 + 64);
+        int8_t *const row = reinterpret_cast<int8_t*>(buf + first), *const patches = row + width + 96;
         f16* const halves = reinterpret_cast<f16*>(patches + size_t(y.w) * K);
         for (int r = t.r0; r < t.r1; r++) {
             for (int j = 0; j < k; j++) {
@@ -275,18 +296,3 @@ const std::vector<Detection>& Engine::best_queries(float threshold, int most) {
     return found_;
 }
 }  // namespace rpy
-#else
-#include <stdexcept>
-
-#include "engine.h"
-
-namespace rpy {         // not on x86 yet
-void Engine::prepare_tokens() { for (auto& o : ops_) if (is_token(o)) throw std::runtime_error("transformer networks are not available on this processor yet"); }
-size_t Engine::token_weights(const Op&) const { return 0; }
-void Engine::pack_token(size_t, const float*) {}
-std::vector<std::array<int, 2>> Engine::token_stripes(const Op&) const { return {}; }
-std::vector<std::array<int, 3>> Engine::token_reads(const Op&, int, int) const { return {}; }
-void Engine::exec_token(const Task&) const {}
-const std::vector<Detection>& Engine::best_queries(float, int) { return found_; }
-}  // namespace rpy
-#endif

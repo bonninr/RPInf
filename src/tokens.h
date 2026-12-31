@@ -3,6 +3,9 @@
 // output pixels [p0, p1), counted in raster order.
 #pragma once
 #include "layers.h"
+#ifndef __aarch64__
+#include "x86_floats.h"
+#endif
 
 namespace rpy {
 // Half of a V, and the same in fp32: without fp16 there is no difference.
@@ -24,12 +27,23 @@ inline Four load4(const f16* p) { return vld1q_f32(p); }
 inline void store4(f16* p, Four v) { vst1q_f32(p, v); }
 inline float32x4_t wide(Four v) { return v; }
 inline Four narrow(float32x4_t v) { return v; }
+inline float32x4x2_t load_pairs(const f16* p) { return vld2q_f32(p); }
+#ifdef __AVX2__
+inline V both(Four l, Four h) { return _mm256_set_m128(h, l); }
+inline Four low4(V v) { return _mm256_castps256_ps128(v); }
+inline Four high4(V v) { return _mm256_extractf128_ps(v, 1); }
+#else
 inline V both(Four l, Four h) { return {l, h}; }
 inline Four low4(V v) { return v.l; }
 inline Four high4(V v) { return v.h; }
+#endif
+#ifdef __aarch64__
 template <int L> V add_lane(V sum, V v, Four by) { return {vfmaq_laneq_f32(sum.l, v.l, by, L), vfmaq_laneq_f32(sum.h, v.h, by, L)}; }
-inline float32x4x2_t load_pairs(const f16* p) { return vld2q_f32(p); }
 inline void store_quads(f16* p, Four a, Four b, Four c, Four d) { vst4q_f32(p, (float32x4x4_t{{a, b, c, d}})); }
+#else
+template <int L> V add_lane(V sum, V v, Four by) { const Four w = _mm_shuffle_ps(by, by, L * 0x55); return vfmaq_f16(sum, v, both(w, w)); }
+inline void store_quads(f16* p, Four a, Four b, Four c, Four d) { Four v[4] = {a, b, c, d}; turn(v); for (int i = 0; i < 4; i++) store4(p + 4 * i, v[i]); }
+#endif
 #endif
 constexpr int kTokens = 64;             // at most so many go through a product at once: each group of weights is read once for all of them
 
@@ -110,7 +124,7 @@ inline void dot_tokens(int k, const int8_t* q, const char* w, int tokens, DotFin
     finish(halves, scales, last, size, 1, 0);
     for (size_t t = 0; t < rest; t++) memcpy(to + t * step, last + t * size, size);
 }
-constexpr size_t kProductScratch = size_t(kTokens) * 16 * 4 + 256;
+inline size_t product_scratch(int) { return size_t(kTokens) * 16 * 4 + 256; }
 // in: the inputs of the tokens (at most kTokens), step elements apart, quantized with the scales at the beginning of the weights if the
 // product is one of 8 bits. Calls done(o, m, part) for each group of m outputs from o on; part has them for all tokens, m per token.
 template <class F> inline void multiply(const Product& p, const void* in, size_t step, int tokens, f16* buf, F&& done) {
@@ -137,7 +151,7 @@ template <class F> inline void multiply(const Product& p, const void* in, size_t
 }
 // The inputs of some tokens in 8 bits. Steps from one token to the next in elements.
 inline void quantize(const f16* x, size_t step, int8_t* q, size_t to_step, int tokens, size_t k, const f16* scales) { rpy_quantize(x, q, size_t(tokens), k / 8, (step - k) * 2, scales, to_step - k); }
-#else
+#elif defined __aarch64__
 // Without fp16: in 8 bits scales for rpy_to_bytes, then groups as conv_bytes has them; in floats as above.
 struct Product {
     int k, n;
@@ -145,7 +159,7 @@ struct Product {
     const f16* w;
     size_t size() const { return dot ? 2 * size_t(k) + bytes_size(k, round_up(n, 8)) : size_t(k + 1) * size_t(round_up(n, 8)); }
 };
-constexpr size_t kProductScratch = size_t(kTokens) * 16;
+inline size_t product_scratch(int) { return size_t(kTokens) * 16; }
 template <class F> inline void multiply(const Product& p, const void* in, size_t step, int tokens, f16* part, F&& done) {
     const int O = round_up(p.n, 8);
     const f16* w = p.w + (p.dot ? 2 * p.k : 0);
@@ -167,6 +181,34 @@ inline void quantize(const f16* x, size_t step, int8_t* q, size_t to_step, int t
     if (to_step == k) return rpy_to_bytes(x, q, size_t(tokens), k / 8, step, scales);
     for (int t = 0; t < tokens; t++) rpy_to_bytes(x + size_t(t) * step, q + size_t(t) * to_step, 1, k / 8, 0, scales);
 }
+#else
+// x86: products of 16-bit integers as in conv_pairs, also for files with 8-bit weights. Every few tokens have a scale of their own.
+struct Product {
+    int k, n;
+    bool dot;               // never
+    const f16* w;
+    size_t size() const { return pairs_size(k, round_up(n, 8)); }
+};
+inline size_t product_scratch(int k) { return size_t(kTokens) * size_t(16 + k / 2) + 64; }
+template <class F> inline void multiply(const Product& p, const void* in, size_t step, int tokens, f16* part, F&& done) {
+    int16_t* const q = reinterpret_cast<int16_t*>(part + size_t(kTokens) * 16);
+    const int16_t* rows[kTokens];
+    float unit[kTokens];
+    for (int t = 0, T; t < tokens; t += T) {
+        T = std::min(kRun, tokens - t);
+        const f16* const from = static_cast<const f16*>(in) + size_t(t) * step;
+        const float top = std::max(rpy_largest(from, size_t(T), size_t(p.k / 8), step), 1e-20f);
+        rpy_to_pairs(from, q + size_t(t) * size_t(p.k), size_t(T), size_t(p.k / 8), step, kInput / top), unit[t] = top / kInput;
+        for (int i = t; i < t + T; i++) rows[i] = q + size_t(i) * size_t(p.k);
+    }
+    const f16* w = p.w;
+    for (int o = 0, m, O = round_up(p.n, 8); o < O; o += m, w += pairs_size(p.k, m)) {
+        m = O - o <= 8 ? 8 : 16;
+        for (int t = 0, T; t < tokens; t += T) T = std::min(kRun, tokens - t), rpy_pairs_table[NONE * 2 + (m == 8)][T - 1](rows + t, 1, size_t(p.k / 8), w, part + t * m, size_t(m) * kSize, 0, unit[t]);
+        done(o, m, part);
+    }
+}
+inline void quantize(const f16*, size_t, int8_t*, size_t, int, size_t, const f16*) {}
 #endif
 // Stores a part of the outputs of a product: y = part, or y = x + part * scale.
 inline void put(const f16* part, int tokens, int o, int m, const Map& y, int p, const Map* x, const f16* scale) {
@@ -206,12 +248,12 @@ inline size_t inputs_scratch(int k) { return size_t(kTokens) * size_t(k) * 3 / 2
 
 // y = act(W norm(x + plus) + b), or y = residual + scale * that. norm, plus and residual may be null.
 struct Linear { Product a; const f16 *norm, *scale; int act; };
-inline size_t linear_scratch(const Linear& l) { return kProductScratch + inputs_scratch(l.a.k); }
+inline size_t linear_scratch(const Linear& l) { return product_scratch(l.a.k) + inputs_scratch(l.a.k); }
 inline void linear(const Map& x, const Map* plus, const Map* residual, const Map& y, const Linear& l, int p0, int p1, f16* buf) {
     for (int p = p0, n; p < p1; p += n) {
         n = std::min(kTokens, p1 - p);
         size_t step;
-        const void* const in = inputs(l.a, x, plus, l.norm, p, n, buf + kProductScratch, step);
+        const void* const in = inputs(l.a, x, plus, l.norm, p, n, buf + product_scratch(l.a.k), step);
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         if (l.a.straight() && l.act != GELU && !residual) {
             for (int o = 0; o < l.a.n; o += 16)
@@ -225,14 +267,14 @@ inline void linear(const Map& x, const Map* plus, const Map* residual, const Map
 
 // y = x + scale * (B act(A norm(x) + a) + b): the map in the middle, 4 times as wide as the others, never leaves the cache of its core.
 struct Feed { Product a, b; const f16 *norm, *scale; int act; };
-inline size_t feed_scratch(const Feed& f) { return kProductScratch + inputs_scratch(f.a.k) + size_t(kTokens) * size_t(f.b.k) + 64; }
+inline size_t feed_scratch(const Feed& f) { return product_scratch(std::max(f.a.k, f.b.k)) + inputs_scratch(f.a.k) + size_t(kTokens) * size_t(f.b.k) + 64; }
 inline void feed(const Map& x, const Map& y, const Feed& f, int p0, int p1, f16* buf) {
-    f16* const mid = buf + kProductScratch + inputs_scratch(f.a.k);
+    f16 *const first = buf + product_scratch(std::max(f.a.k, f.b.k)), *const mid = first + inputs_scratch(f.a.k);
     const size_t M = size_t(f.b.k);
     for (int p = p0, n; p < p1; p += n) {
         n = std::min(kTokens, p1 - p);
         size_t step;
-        const void* const in = inputs(f.a, x, nullptr, f.norm, p, n, buf + kProductScratch, step);
+        const void* const in = inputs(f.a, x, nullptr, f.norm, p, n, first, step);
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         if (f.a.straight() && f.b.dot && f.act != NONE)     // the groups know the scales of the next product
             for (int o = 0; o < f.a.n; o += 16)
@@ -269,8 +311,15 @@ inline void transpose8(const f16* p, size_t step, f16* d, size_t to) {
         vst1q_f16(d + i * to, vreinterpretq_f16_f64(vtrn1q_f64(b[i], b[i + 4])));
         vst1q_f16(d + (i + 4) * to, vreinterpretq_f16_f64(vtrn2q_f64(b[i], b[i + 4])));
     }
-#else
+#elif !defined __aarch64__
     for (size_t i = 0; i < 8; i += 4) for (size_t j = 0; j < 8; j += 4) {       // 4 x 4 at a time
+        Four r[4];
+        for (size_t t = 0; t < 4; t++) r[t] = load4(p + (i + t) * step + j);
+        turn(r);
+        for (size_t t = 0; t < 4; t++) store4(d + (j + t) * to + i, r[t]);
+    }
+#else
+    for (size_t i = 0; i < 8; i += 4) for (size_t j = 0; j < 8; j += 4) {
         float32x4_t r[4], a[4];
         for (size_t t = 0; t < 4; t++) r[t] = vld1q_f32(p + (i + t) * step + j);
         for (int t = 0; t < 4; t += 2) a[t] = vtrn1q_f32(r[t], r[t + 1]), a[t + 1] = vtrn2q_f32(r[t], r[t + 1]);
@@ -324,6 +373,15 @@ inline float softmax(f16* s, int n, int N) {
     return vaddvq_f32(sum);
 }
 
+#elif !defined __aarch64__
+inline float softmax(f16* s, int n, int N) {
+    for (int j = n; j < N; j++) s[j] = -1e30f;              // e^-87, less than nothing next to the largest one
+    V top = vld1q_f16(s), sum = vdupq_n_f16(0);
+    for (int j = 8; j < N; j += 8) top = vmaxq_f16(top, vld1q_f16(s + j));
+    top = vdupq_n_f16(vmaxvq_f16(top));
+    for (int j = 0; j < N; j += 8) { const V y = exp_of(vsubq_f16(vld1q_f16(s + j), top)); vst1q_f16(s + j, y), sum = vaddq_f16(sum, y); }
+    return vaddvq_f16(sum);
+}
 #else
 inline float softmax(f16* s, int n, int N) {
     for (int j = n; j < N; j++) s[j] = -1e30f;              // e^-87, less than nothing next to the largest one
@@ -606,14 +664,14 @@ inline V sigmoid(V x) {
     auto half = [](float32x4_t v) { const float32x4_t e = exp4(vnegq_f32(vabsq_f32(v))), one = vdupq_n_f32(1), s = vdivq_f32(one, vaddq_f32(one, e)); return vbslq_f32(vcgtzq_f32(v), s, vmulq_f32(e, s)); };
     return both(narrow(half(wide(low4(x)))), narrow(half(wide(high4(x)))));
 }
-inline size_t gate_scratch(const Product& a) { return kProductScratch + inputs_scratch(a.k) + size_t(kTokens) * size_t(a.k) + 64; }
+inline size_t gate_scratch(const Product& a) { return product_scratch(a.k) + inputs_scratch(a.k) + size_t(kTokens) * size_t(a.k) + 64; }
 inline void gate(const Map& x, const Map& y, const Product& a, const f16* norm, int p0, int p1, f16* buf) {
     const int C = y.c;
-    f16* const sum = buf + kProductScratch + inputs_scratch(a.k);
+    f16 *const first = buf + product_scratch(a.k), *const sum = first + inputs_scratch(a.k);
     for (int p = p0, n; p < p1; p += n) {
         n = std::min(kTokens, p1 - p);
         size_t step;
-        const void* const in = inputs(a, x, nullptr, nullptr, p, n, buf + kProductScratch, step);
+        const void* const in = inputs(a, x, nullptr, nullptr, p, n, first, step);
         std::fill_n(sum, size_t(n) * size_t(C), f16(0));
         multiply(a, in, step, n, buf, [&](int o, int m, const f16* part) {
             for (int t = 0; t < n; t++)

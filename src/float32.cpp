@@ -257,7 +257,7 @@ void rpy_to_pairs(const f16* x, int16_t* q, size_t pixels, size_t vectors, size_
 void rpy_wino_quantize(const f16* x, int8_t* to, size_t vectors, size_t frequencies, f16* scales) {
     int16_t* q = reinterpret_cast<int16_t*>(to);
     for (size_t f = 0; f < frequencies; f++, x += 8 * vectors, q += 8 * vectors) {
-        const f16 top = std::max(rpy_largest(x, 1, vectors, 0), 1e-20f);
+        const f16 top = scale_top(rpy_largest(x, 1, vectors, 0), 256);
         scales[f] = top / kInput;
         rpy_to_pairs(x, q, 1, vectors, 0, kInput / top);
     }

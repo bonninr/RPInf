@@ -68,9 +68,10 @@ jobs:
           mkdir -p build
           python3 kernels/a72.py build/a72_kernels.S
           s=(src/{model,exact,engine,lazy,detect,gate,tokens,float32}.cpp tests/test_{engine,picture,layers,kernels}.cpp)
-          case "$F" in *cortex-a72*) s+=(build/a72_kernels.S tests/test_tokens.cpp); more=tokens;; esac
+          s+=(tests/test_tokens.cpp)
+          case "$F" in *cortex-a72*) s+=(build/a72_kernels.S);; esac
           printf '%s\n' "${s[@]}" | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
-          printf '%s\n' engine picture layers kernels $more | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
+          printf '%s\n' engine picture layers kernels tokens | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
       - name: Inner loops on a model of the Cortex-A72
         if: ${{ matrix.kind == 'a72' }}
         run: |
@@ -85,7 +86,7 @@ jobs:
           case "$KIND" in
             a72|"a72 sanitized 0") t=("test_picture" "test_layers" "test_kernels" "test_tokens");;
             "a72 sanitized"*) t=();;
-            *) t=("test_picture" "test_layers" "test_kernels");;
+            *) t=("test_picture" "test_layers" "test_kernels" "test_tokens");;
           esac
           if [ -n "$first" ]; then t+=("test_engine 20 0 1 $first" "test_engine 20 0 1 $((first + 20))" "test_engine 0 150 1 $first" "test_engine 0 150 1 $((first + 150))")
           elif [ -n "$checked" ]; then t+=("test_engine 40 300 1 0" "test_engine 40 300 1 1000" "test_engine 40 300 1 2000")
@@ -103,27 +104,38 @@ jobs:
         id: cache
         with:
           path: networks
-          key: networks-1
+          key: networks-2
       - name: Export
         if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         run: |
-          python3 -m venv /tmp/e && /tmp/e/bin/pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu && /tmp/e/bin/pip install -q libreyolo==1.10.0 onnx
+          python3 -m venv /tmp/e && /tmp/e/bin/pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu && /tmp/e/bin/pip install -q "libreyolo[rfdetr]==1.10.0" onnx
           mkdir networks && cd networks
-          curl -sSfLO https://huggingface.co/LibreYOLO/LibreYOLO26n/resolve/main/LibreYOLO26n.pt -sSfLO https://huggingface.co/LibreYOLO/LibreYOLO9t/resolve/main/LibreYOLO9t.pt
+          curl -sSfLO https://huggingface.co/LibreYOLO/LibreYOLO26n/resolve/main/LibreYOLO26n.pt -sSfLO https://huggingface.co/LibreYOLO/LibreYOLO9t/resolve/main/LibreYOLO9t.pt \
+            -sSfLO https://huggingface.co/LibreYOLO/LibreDFINEn/resolve/main/LibreDFINEn.pt -sSfLO https://huggingface.co/LibreYOLO/LibreRFDETRn/resolve/main/LibreRFDETRn.pt
           curl -sSfL http://images.cocodataset.org/val2017/000000039769.jpg -o picture.jpg
-          for n in LibreYOLO26n LibreYOLO9t; do /tmp/e/bin/python -c "import sys; from libreyolo import LibreYOLO; LibreYOLO(sys.argv[1] + '.pt', device='cpu').export(format='onnx', output_path=sys.argv[1] + '.onnx')" $n; done
+          for n in LibreYOLO26n LibreYOLO9t LibreDFINEn LibreRFDETRn; do /tmp/e/bin/python -c "import sys; from libreyolo import LibreYOLO; LibreYOLO(sys.argv[1] + '.pt', device='cpu').export(format='onnx', output_path=sys.argv[1] + '.onnx')" $n; done
           rm -f ./*.pt; ls -la
       - name: Build
         run: |
           lscpu | grep -E "Model name|^CPU\(s\)|Thread|L2|L3"; grep -m1 -owE "avx512f|avx512_vnni|avx_vnni" /proc/cpuinfo | sort -u | xargs
           python3 -m venv /tmp/v && /tmp/v/bin/pip install -q onnx onnxruntime openvino pillow numpy &
           mkdir -p build
-          for k in avx2 sse; do for f in model exact engine lazy detect gate tokens float32; do echo "$k src/$f.cpp"; done; echo "$k tests/run_images.cpp"; done |
-            xargs -P4 -L1 sh -c 'case $0 in avx2) F="-mavx2 -mfma";; *) F=-msse4.1;; esac; mkdir -p build/$0; g++ -std=c++20 -O3 -pthread -Isrc $F -c $1 -o build/$0/$(basename $1).o'
-          for k in avx2 sse; do g++ -pthread build/$k/*.o -o networks/run_images-$k; done
+          for k in avx2 sse fixed; do for f in src/{model,exact,engine,lazy,detect,gate,tokens,float32} tests/run_images tests/test_lazy; do echo "$k $f"; done; done | grep -v "fixed.*run_images" |
+            xargs -P4 -L1 sh -c 'case $0 in avx2) F="-mavx2 -mfma";; fixed) F="-mavx2 -mfma -DRPY_FIXED_SCALE";; *) F=-msse4.1;; esac; mkdir -p build/$0/t; o=build/$0; case $1 in tests*) o=$o/t;; esac; g++ -std=c++20 -O3 -pthread -Isrc $F -c $1.cpp -o $o/$(basename $1).o'
+          for k in avx2 sse fixed; do g++ -pthread build/$k/*.o build/$k/t/test_lazy.o -o build/test_lazy-$k; done
+          for k in avx2 sse; do g++ -pthread build/$k/*.o build/$k/t/run_images.o -o networks/run_images-$k; done
           wait
-          for n in LibreYOLO26n LibreYOLO9t; do /tmp/v/bin/python tools/convert.py networks/$n.onnx networks/$n.rpy; done
-      - name: Speed of whole networks
+          for n in LibreYOLO26n LibreYOLO9t LibreDFINEn LibreRFDETRn; do /tmp/v/bin/python tools/convert.py networks/$n.onnx networks/$n.rpy; done
+      - name: Runs that compute only what changed
         run: |
-          /tmp/v/bin/python tests/bench_networks.py networks networks/picture.jpg LibreYOLO26n LibreYOLO9t | tee build/log.txt
+          /tmp/v/bin/python -c "
+          from PIL import Image
+          p = Image.open('networks/picture.jpg').convert('RGB').resize((640, 640))
+          open('build/frames.rgb', 'wb').write(p.tobytes() + p.transpose(Image.FLIP_LEFT_RIGHT).tobytes())"
+          for k in fixed avx2 sse; do echo "== $k"; build/test_lazy-$k networks/LibreYOLO9t.rpy build/frames.rgb || bad=1; done
+          exit ${bad:-0}
+      - name: Speed of whole networks
+        if: ${{ !cancelled() }}
+        run: |
+          /tmp/v/bin/python tests/bench_networks.py networks networks/picture.jpg LibreYOLO26n LibreYOLO9t LibreDFINEn LibreRFDETRn | tee build/log.txt
           ! grep -q FAIL build/log.txt

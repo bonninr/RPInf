@@ -1,7 +1,6 @@
 // Runs that compute only what changed. The picture is compared with the kept one in blocks of 8 x 8 pixels; every layer computes the tiles
 // of 4 x 4 outputs (4 x 2 on small maps) that see a changed tile of its input. A tile whose new values differ from the kept ones by at most epsilon
 // steps of 8 bits keeps the old ones and counts as unchanged: nothing behind it is computed, and slow changes add up until they pass epsilon.
-#ifdef __aarch64__
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -9,6 +8,7 @@
 
 #include "engine.h"
 #include "layers.h"
+#include "simd.h"
 
 namespace rpy {
 namespace {
@@ -29,7 +29,20 @@ template <class F> void each_run(Bits b, F&& f) {
         b &= a + n >= 128 ? Bits(0) : ~first_bits(a + n);
     }
 }
+#ifdef __aarch64__
 uint64_t ticks() { uint64_t t; asm volatile("mrs %0, cntvct_el0" : "=r"(t)); return t; }
+#else
+uint64_t ticks() { return uint64_t(std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1)); }
+#endif
+// Sum of the differences of 24 bytes.
+uint32_t apart(const uint8_t* a, const uint8_t* b) {
+#ifdef __aarch64__
+    return vaddlvq_u8(vabdq_u8(vld1q_u8(a), vld1q_u8(b))) + vaddlv_u8(vabd_u8(vld1_u8(a + 16), vld1_u8(b + 16)));
+#else
+    const __m128i s = _mm_sad_epu8(vld1q_u8(a), vld1q_u8(b)), t = _mm_sad_epu8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(a + 16)), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(b + 16)));
+    return uint32_t(_mm_cvtsi128_si32(s) + _mm_extract_epi16(s, 4) + _mm_cvtsi128_si32(t));
+#endif
+}
 f16* store(size_t n) {      // per thread, apart from scratch(), which the layers use
     thread_local std::vector<f16> v;
     if (v.size() < n + 64) v.resize(n + 64);
@@ -56,6 +69,7 @@ std::array<int, 2> reach(const Op& o, bool second, int a, int b) {
 // Whether h x w pixels of c channels differ by more than the limits; steps in bytes from pixel to pixel and row to row.
 bool differ(const char* a, size_t as, size_t ar, const char* b, size_t bs, size_t br, int h, int w, int c, bool bytes, const f16* limits, uint8_t limit) {
     for (int j = 0; j < h; j++, a += ar, b += br) {
+#ifdef __aarch64__          // elsewhere no map has bytes
         if (bytes) {
             uint8x16_t most = vdupq_n_u8(0);
             for (int i = 0; i < w; i++) {
@@ -65,7 +79,12 @@ bool differ(const char* a, size_t as, size_t ar, const char* b, size_t bs, size_
                 if (k < c) most = vmaxq_u8(most, vcombine_u8(vreinterpret_u8_s8(vabd_s8(vld1_s8(p + k), vld1_s8(q + k))), vdup_n_u8(0)));
             }
             if (vmaxvq_u8(most) > limit) return true;
-        } else {
+            continue;
+        }
+#else
+        (void)bytes, (void)limit;
+#endif
+        {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             uint16x8_t any = vdupq_n_u16(0);
             for (int i = 0; i < w; i++) {
@@ -73,6 +92,13 @@ bool differ(const char* a, size_t as, size_t ar, const char* b, size_t bs, size_
                 for (int k = 0; k < c; k += 8) any = vorrq_u16(any, vcgtq_f16(vabdq_f16(vld1q_f16(p + k), vld1q_f16(q + k)), vld1q_f16(limits + k)));
             }
             if (vmaxvq_u16(any)) return true;
+#elif !defined __aarch64__
+            V most = vdupq_n_f16(-1);
+            for (int i = 0; i < w; i++) {
+                const f16 *p = reinterpret_cast<const f16*>(a + size_t(i) * as), *q = reinterpret_cast<const f16*>(b + size_t(i) * bs);
+                for (int k = 0; k < c; k += 8) most = vmaxq_f16(most, vsubq_f16(vabsq_f16(vsubq_f16(vld1q_f16(p + k), vld1q_f16(q + k))), vld1q_f16(limits + k)));
+            }
+            if (any_above(most, 0)) return true;
 #else
             uint32x4_t any = vdupq_n_u32(0);
             for (int i = 0; i < w; i++) {
@@ -186,7 +212,7 @@ float Engine::look() {
             uint32_t sum = 0;
             for (int j = 0; j < kBlock; j++) {
                 const uint8_t *a = from + size_t(j) * line + c * 24, *b = to + size_t(j) * line + c * 24;
-                sum += vaddlvq_u8(vabdq_u8(vld1q_u8(a), vld1q_u8(b))) + vaddlv_u8(vabd_u8(vld1_u8(a + 16), vld1_u8(b + 16)));
+                sum += apart(a, b);
             }
             if (sum <= limit) blocks_[size_t(r)] &= ~(kOne << c);
             else for (int j = 0; j < kBlock; j++) memcpy(to + size_t(j) * line + c * 24, from + size_t(j) * line + c * 24, 24);
@@ -271,7 +297,12 @@ Engine::Bits Engine::fill(const Task& t, Bits need) const {
     const Act act = this->act(size_t(t.op));
     const f16* w = w_ + w_off_[size_t(t.op)];
     const Map x = o.in0 ? map(o.in0) : Map{}, u = o.type == CONV && o.extra == UPSAMPLED ? map(o.in1) : Map{};
-    const bool packed = is_dot(o) && o.k == 1 && y.w % 4 == 0 && n < k.across;
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+    const bool pairs = false;
+#else
+    const bool pairs = pairs_[size_t(t.op)];
+#endif
+    const bool packed = (is_dot(o) || pairs) && o.k == 1 && y.w % 4 == 0 && n < k.across;
     const size_t size = size_t(h) * size_t(round_up(y.w, 4)) * size_t(O) + 64, apart = size_t(h) * 4 * size_t(n) * size_t(round_up(x.c, 8) + round_up(u.c, 8)) + 128;
     f16* const own = store(size + (packed ? apart : 0));
     Map s = y;
@@ -287,7 +318,7 @@ Engine::Bits Engine::fill(const Task& t, Bits need) const {
                 each_run(need, [&](int a, int b) {
                     const char* from = reinterpret_cast<const char*>(at(m, t.r0 * wide / 4 + j, a * wide));
                     if (step == c) { memcpy(d, from, c * size_t((b - a) * wide)), d += c * size_t((b - a) * wide); return; }
-                    for (int i = 0; i < (b - a) * wide; i++, from += step, d += c) for (size_t e = 0; e < c; e += 8) vst1_u8(reinterpret_cast<uint8_t*>(d + e), vld1_u8(reinterpret_cast<const uint8_t*>(from + e)));
+                    for (int i = 0; i < (b - a) * wide; i++, from += step, d += c) for (size_t e = 0; e < c; e += 8) memcpy(d + e, from + e, 8);
                 });
             return g;
         };
@@ -296,6 +327,9 @@ Engine::Bits Engine::fill(const Task& t, Bits need) const {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         if (u.p) conv_dot_upsample(gx, gather(u, own + size + size_t(gx.h) * gx.w * gx.cs + 32, h / 2, 2), s, w, act, 0, h, scratch(dot_upsample_scratch(x.c, u.c, s.w)));
         else conv_dot1(gx, s, w, act, 0, h * s.w, scratch(dot1_scratch()));
+#elif !defined __aarch64__
+        if (u.p) conv_pairs_upsample(gx, gather(u, own + size + size_t(gx.h) * gx.w * gx.cs + 32, h / 2, 2), s, w, act, 0, h, scratch(pairs_upsample_scratch(x.c, u.c, s.w, y.c)));
+        else conv_pairs(gx, s, 1, 1, 0, w, act, 0, h * s.w, scratch(pairs_scratch(x.c, s.w, 1, h)));
 #else
         if (u.p) conv_bytes_upsample(gx, gather(u, own + size + size_t(gx.h) * gx.w * gx.cs + 32, h / 2, 2), s, w, act, 0, h, scratch(bytes_upsample_scratch(x.c, u.c, s.w)));
         else conv_bytes(gx, s, 1, 1, 0, w, act, 0, h * s.w, scratch(bytes_scratch(x.c, s.w, 1, h)));
@@ -307,16 +341,24 @@ Engine::Bits Engine::fill(const Task& t, Bits need) const {
 #ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             if (exact_rgb_) return conv_pairs_rgb(image, height_, width_, s, int(o.k), int(o.s), w, act, t.r0, t.r1, scratch(pairs_rgb_scratch(width_, int(o.k))), o.border, 4 * a, std::min(y.w, 4 * b));
 #endif
+#ifdef __aarch64__
             conv_dot_rgb(image, height_, width_, s, int(o.k), int(o.s), w, act, t.r0, t.r1, scratch(dot_rgb_scratch(width_, int(o.k))), o.border, 4 * a, std::min(y.w, 4 * b));
+#endif
         });
     } else if (is_dot(o) && o.k == 3) {
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         each_run(need, [&](int a, int b) { conv_dot3(x, s, int(o.s), w, act, t.r0, t.r1, scratch(dot3_scratch(x.c, x.w)), o.extra == POOLED, 4 * a, std::min(y.w, 4 * b)); });
-#else
+#elif defined __aarch64__
         const int k = int(o.k), q = int(o.s);
         each_run(need, [&](int a, int b) { conv_bytes(x, s, k, q, int(o.pad), w, act, t.r0 * y.w, t.r1 * y.w, scratch(bytes_scratch(x.c, x.w, k, (h - 1) * q + k)), 4 * a, std::min(y.w, 4 * b)); });
 #endif
-    } else if (o.type == CONV && o.k == 1 && !o.extra && !is_dot(o)) {
+    }
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+    else if (pairs && !o.extra) {
+        each_run(need, [&](int a, int b) { conv_pairs(x, s, int(o.k), int(o.s), int(o.pad), w, act, t.r0 * y.w, t.r1 * y.w, scratch(pairs_scratch(x.c, x.w, int(o.k), (h - 1) * int(o.s) + int(o.k))), 4 * a, std::min(y.w, 4 * b)); });
+    }
+#endif
+    else if (o.type == CONV && o.k == 1 && !o.extra && !is_dot(o)) {
         each_run(need, [&](int a, int b) { for (int r = t.r0; r < t.r1; r++) conv_direct(x, s, 1, 1, 0, w, act, r * y.w + 4 * a, r * y.w + std::min(y.w, 4 * b)); });
     } else if (o.type == TILEPOOL4) {
         each_run(need, [&](int a, int b) { tilepool4(x, s, t.r0, t.r1, 4 * a, std::min(y.w, 4 * b)); });
@@ -340,7 +382,7 @@ Engine::Bits Engine::take_over(const Task& t, const Map& s, bool packed, Bits ne
         if (!differ(a, ss, ss * size_t(s.w), d, ys, ys * size_t(y.w), h, wide, O, y.bytes, limits, uint8_t(std::min(epsilon_, 255.f)))) continue;
         changed |= kOne << c;
         for (int j = 0; j < h; j++, a += ss * size_t(s.w), d += ys * size_t(y.w))
-            for (int p = 0; p < wide; p++) for (size_t e = 0; e < bytes; e += 8) vst1_u8(reinterpret_cast<uint8_t*>(d + size_t(p) * ys + e), vld1_u8(reinterpret_cast<const uint8_t*>(a + size_t(p) * ss + e)));
+            for (int p = 0; p < wide; p++) for (size_t e = 0; e < bytes; e += 8) memcpy(d + size_t(p) * ys + e, a + size_t(p) * ss + e, 8);
     }
     if (profile) compare_ticks += ticks() - start;
     return changed;
@@ -391,17 +433,3 @@ double Engine::left(int stride) const {
     return all > 0 ? done / all : 0;
 }
 }  // namespace rpy
-#else
-#include <stdexcept>
-
-#include "engine.h"
-
-namespace rpy {         // not on x86 yet: every run computes everything
-void Engine::lazy(float epsilon) { if (epsilon >= 0) throw std::runtime_error("computing only what changed is not available on this processor yet"); }
-bool Engine::begin_lazy() { return true; }
-void Engine::end_lazy(double) {}
-void Engine::exec_part(const Task& t) const { exec(t); }
-double Engine::left(int) const { return 1; }
-double Engine::left_of(size_t) const { return 1; }
-}  // namespace rpy
-#endif

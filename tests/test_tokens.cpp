@@ -62,7 +62,15 @@ struct Weights {
         const double unit = 4 / std::sqrt(k) / 127;         // of a weight
         for (auto& v : a) { v = std::clamp(random(1 / std::sqrt(k)), -127 * unit, 127 * unit); v = dot ? std::nearbyint(v / unit) * unit : double(f16(v)); }
         for (int o = 0; o < n; o++) b[size_t(o)] = double(f16(random(1)));
-        auto weight = [&](int o, int i) { return o < n ? a[size_t(o) * k + size_t(i)] : 0; };
+        auto weight = [&](int o, int i) { return o < n ? a[size_t(o) * k + size_t(i)] : 0.; };
+#ifndef __aarch64__
+        p.dot = false;                                      // weights of 8 bits, inputs of 16
+        for (int g = 0, m; g < round_up(n, 8); g += m) {
+            m = round_up(n, 8) - g <= 8 ? 8 : 16;
+            pack_pairs(d, m, k, [&](int o, int i) { return weight(g + o, i); }, [&](int o) { return b[size_t(g + o)]; });
+            d += pairs_size(k, m);
+        }
+#else
         if (dot) {
             std::vector<float> inv(size_t(k), 32.f), zero(size_t(k), 3.f);
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
@@ -87,6 +95,7 @@ struct Weights {
                 for (int o = 0; o < m; o++) *d++ = f16(b[size_t(g + o)]);
                 for (int i = 0; i < k; i++) for (int o = 0; o < m; o++) *d++ = f16(weight(g + o, i));
             }
+#endif
     }
     std::vector<double> operator()(std::vector<double> x, bool bytes) const {
         std::vector<double> y(size_t(p.n));

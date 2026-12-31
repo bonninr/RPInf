@@ -171,5 +171,14 @@ private:
 struct Silu {
     V operator()(V x) const { const Exp e = exp_parts(vsubq_f16(vdupq_n_f16(0), x)); return vdivq_f16(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
 };
+struct Gelu {       // as above
+    V operator()(V x) const {
+        const V a = vabsq_f16(x);
+        V p = vdupq_n_f16(5.3830e-6f);
+        for (float c : {4.88906e-5f, 3.80036e-5f, 3.2776263e-3f, 2.11410061e-2f, 4.98673470e-2f, 1.f}) p = vfmaq_f16(vdupq_n_f16(c), p, a);
+        for (int i = 0; i < 4; i++) p = vmulq_f16(p, p);
+        return vsubq_f16(vmaxq_f16(x, vdupq_n_f16(0)), vdivq_f16(vmulq_n_f16(a, 0.5f), p));
+    }
+};
 #endif
 }  // namespace rpy

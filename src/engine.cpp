@@ -58,7 +58,7 @@ Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, boo
     for (auto& o : ops_) {
         const int c = round_up(int(t_[o.in0].c), 8), n = round_up(int(t_[o.out].c), 8);
         wino_dot_.push_back(kPairs && is_wino(o) && wide(c, n));
-        pairs_.push_back(kPairs && o.type == CONV && !is_wino(o) && !is_dot(o) && !o.extra && (o.k == 1 || o.k == 3) && c >= 16 && n >= 24);
+        pairs_.push_back(kPairs && o.type == CONV && !is_wino(o) && !is_dot(o) && (!o.extra || o.extra == UPSAMPLED) && (o.k == 1 || o.k == 3) && c >= 16 && n >= 24);
     }
 #endif
     find_gates();
@@ -296,6 +296,13 @@ void Engine::pack(size_t i, const float* values) {
                 for (int g = 0, m; g < O; g += m) {
                     m = O - g <= 8 ? 8 : 16;
                     const int cc = part ? c : cu, first = part ? 0 : c;
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+                    if (pairs_[i]) {
+                        pack_pairs(d, m, round_up(cc, 8), [&](int q, int j) { return g + q < n && j < cc ? w[size_t(g + q) * size_t(c + cu) + size_t(first + j)] : 0.f; }, [&](int q) { return !part && g + q < n ? b[g + q] : 0.f; });
+                        d += pairs_size(round_up(cc, 8), m);
+                        continue;
+                    }
+#endif
                     if (!part) for (int q = 0; q < m; q++) *d++ = g + q < n ? f16(b[g + q]) : f16(0);
                     for (int j = 0; j < round_up(cc, 8); j++)
                         for (int q = 0; q < m; q++) *d++ = g + q < n && j < cc ? f16(w[size_t(g + q) * (c + cu) + first + j]) : f16(0);
@@ -615,7 +622,11 @@ void Engine::compute(const Task& t, const Map& y) const {
             else
 #endif
             conv_wino(x, y, w, b, plus, act, r0 / 4, (r1 + 3) / 4, scratch(wino_scratch(x.c, dot)), dot);
-        } else if (o.extra == UPSAMPLED) conv_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(upsample_scratch(y.w, y.c)));
+        }
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+        else if (o.extra == UPSAMPLED && pairs_[size_t(t.op)]) conv_pairs_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(pairs_upsample_scratch(x.c, int(t_[o.in1].c), y.w, y.c)));
+#endif
+        else if (o.extra == UPSAMPLED) conv_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(upsample_scratch(y.w, y.c)));
 #ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         else if (pairs_[size_t(t.op)]) conv_pairs(x, y, int(o.k), int(o.s), int(o.pad), w, act, r0 * y.w, r1 * y.w, scratch(pairs_scratch(x.c, x.w, int(o.k), (r1 - r0 - 1) * int(o.s) + int(o.k))));
 #endif
