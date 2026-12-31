@@ -75,7 +75,7 @@ jobs:
         if: ${{ matrix.kind == 'a72' }}
         run: |
           m=$(ls /usr/bin/llvm-mca* | head -n 1) || { sudo apt-get install -yqq llvm > /dev/null; m=$(ls /usr/bin/llvm-mca* | head -n 1); }
-          python3 kernels/a72.py --model | "$m" -mtriple=aarch64 -mcpu=cortex-a72 -iterations=200 -instruction-info=0 | grep -E "Code Region|Total Cycles|Block RThroughput|IPC|uOps"
+          for k in floats bytes mixed; do echo "MODEL $k: $(python3 kernels/a72.py --model $k | "$m" -mtriple=aarch64 -mcpu=cortex-a72 -iterations=1000 -instruction-info=0 -resource-pressure=0 | grep -E "Total Cycles|RThroughput|IPC" | xargs)"; done
       - name: Test
         env:
           UBSAN_OPTIONS: print_stacktrace=1
