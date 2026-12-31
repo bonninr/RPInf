@@ -42,9 +42,9 @@ int main() {
         if (!wino && !dw) pack_byte_scales(inv.data(), offset.data(), c, pairs);
 #endif
 #ifdef __aarch64__
-        const auto integers = conv_bytes;
+        const auto integers = [](auto&&... a) { conv_bytes(a...); };
 #else
-        const auto integers = conv_pairs;
+        const auto integers = [](auto&&... a) { conv_pairs(a...); };
 #endif
         double times[2] = {1e9, 1e9};
         for (int r = 0; r < 80; r++) {

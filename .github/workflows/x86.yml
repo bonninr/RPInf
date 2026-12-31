@@ -125,7 +125,13 @@ jobs:
           for k in avx2 sse fixed; do g++ -pthread build/$k/*.o build/$k/t/test_lazy.o -o build/test_lazy-$k; done
           for k in avx2 sse; do g++ -pthread build/$k/*.o build/$k/t/run_images.o -o networks/run_images-$k; done
           wait
-          for n in LibreYOLO26n LibreYOLO9t LibreDFINEn LibreRFDETRn; do /tmp/v/bin/python tools/convert.py networks/$n.onnx networks/$n.rpy; done
+          for n in LibreYOLO26n LibreYOLO9t LibreDFINEn LibreRFDETRn; do /tmp/v/bin/python tools/convert.py networks/$n.onnx networks/$n.rpy || touch build/bad; done
+      - uses: actions/upload-artifact@v7
+        if: ${{ hashFiles('build/bad') != '' }}
+        with:
+          name: exports
+          path: networks/Libre[DR]*.onnx
+          retention-days: 1
       - name: Runs that compute only what changed
         run: |
           /tmp/v/bin/python -c "
@@ -137,5 +143,5 @@ jobs:
       - name: Speed of whole networks
         if: ${{ !cancelled() }}
         run: |
-          /tmp/v/bin/python tests/bench_networks.py networks networks/picture.jpg LibreYOLO26n LibreYOLO9t LibreDFINEn LibreRFDETRn | tee build/log.txt
-          ! grep -q FAIL build/log.txt
+          /tmp/v/bin/python tests/bench_networks.py networks networks/picture.jpg $(cd networks; ls ./*.rpy | xargs -n1 basename -s .rpy) | tee build/log.txt
+          ! grep -q FAIL build/log.txt && test ! -e build/bad

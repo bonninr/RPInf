@@ -73,7 +73,17 @@ All weights are third-party ones; those of YOLO26 were used for these measuremen
     for box, score, name in zip(r.boxes.xyxy, r.boxes.conf, r.boxes.names):
         print(name, score, box)
 
-Install it on the Pi with `pip install .` in this folder; g++ compiles the engine in half a minute. numpy is the only dependency of running networks.
+Install it with `pip install .` in this folder; g++ compiles the engines in one to three minutes. The package holds one for each kind of processor and
+takes the right one by itself:
+
+| `rpinf.kernels()` | Processor | Computes in |
+|---|---|---|
+| `a76` | Raspberry Pi 5, Cortex-A76 and later | 16-bit floats, 8-bit integers |
+| `a72` | Raspberry Pi 4 and 3, every other 64-bit Arm | 32-bit floats, 8-bit integers |
+| `avx2` | PCs with AVX2 and FMA | 32-bit floats, 16-bit integers |
+| `sse` | PCs with SSE4.1 | 32-bit floats, 16-bit integers |
+
+The same model files run on all of them. The environment variable `RPINF_KERNELS` chooses one by hand. numpy is the only dependency of running networks.
 
 Median time of `m(frame)` with YOLO9-t in 8 bits and 4 threads, scaling and results included:
 
