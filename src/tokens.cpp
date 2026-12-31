@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "engine.h"
+#include "half.h"
 
 namespace rpy {
 namespace {
@@ -21,7 +22,7 @@ void from_halves(const void* from, f16* to, size_t n) {
     memcpy(to, from, 2 * n);
 #else
     const uint16_t* const h = static_cast<const uint16_t*>(from);
-    for (size_t i = 0; i < n; i++) to[i] = vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h[i]))), 0);
+    for (size_t i = 0; i < n; i++) to[i] = from_half(h[i]);
 #endif
 }
 }  // namespace

@@ -7,6 +7,7 @@
 #include "draw.h"
 #include "engine.h"
 #include "flow.h"
+#include "half.h"
 #include "track.h"
 #include "video.h"
 using namespace rpy;
@@ -47,7 +48,16 @@ Picture picture(const rpy_picture* q) {
 }
 rpy_picture plain(const Picture& p) { return {p.y, p.uv, p.v, int64_t(p.line), int64_t(p.column), p.w, p.h, p.kind, p.bt601, p.full}; }
 
-const f16* halves(const uint16_t* p) { return reinterpret_cast<const f16*>(p); }
+// Masks go to the caller in 16 bits, whatever the engine computes in.
+std::vector<f16> halves(const uint16_t* p, size_t n) {
+    std::vector<f16> v(n);
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+    memcpy(v.data(), p, 2 * n);
+#else
+    for (size_t i = 0; i < n; i++) v[i] = from_half(p[i]);
+#endif
+    return v;
+}
 
 // Bytes that are 1 where something was drawn.
 class Plane {
@@ -133,12 +143,16 @@ int64_t rpy_masks(rpy_model* m, int32_t (*size)[2], float (*place)[4]) {
     });
 }
 int rpy_cells(const rpy_model* m, uint16_t* out) {
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     for (auto& k : m->masks) if (!k.v.empty()) memcpy(out, k.v.data(), k.v.size() * 2), out += k.v.size();
+#else
+    for (auto& k : m->masks) for (float v : k.v) *out++ = to_half(v);
+#endif
     return 0;
 }
 int rpy_fill(const uint16_t* cells, const int32_t size[2], const float s[4], const float box[4], uint8_t* out, int w, int h) {
     return guarded([&] {
-        if (size[0] > 0 && size[1] > 0) Painter{Plane(out, w, h)}.mask(halves(cells), size[0], size[1], s[0], s[1], s[2], s[3], box[0], box[1], box[2], box[3]);
+        if (size[0] > 0 && size[1] > 0) Painter{Plane(out, w, h)}.mask(halves(cells, size_t(size[0]) * size_t(size[1])).data(), size[0], size[1], s[0], s[1], s[2], s[3], box[0], box[1], box[2], box[3]);
         return 0;
     });
 }
@@ -201,7 +215,8 @@ int rpy_draw(const rpy_picture* p, int n, const float* v, int points, const int3
             s.id = ids ? ids[i] : 0, s.text = texts[i];
             if (cells) {
                 const size_t count = size_t(size[i][0]) * size_t(size[i][1]);
-                s.mask.assign(halves(cells), halves(cells) + count), cells += count;
+                const std::vector<f16> v = halves(cells, count);
+                s.mask.assign(v.begin(), v.end()), cells += count;
                 s.mw = size[i][0], s.mh = size[i][1], s.mx = place[i][0], s.my = place[i][1], s.sx = place[i][2], s.sy = place[i][3];
             }
             all.push_back(std::move(s));

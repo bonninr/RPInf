@@ -4,6 +4,7 @@
 #include <cstring>
 #include <random>
 
+#include "half.h"
 #include "layers.h"
 using namespace rpy;
 
@@ -18,14 +19,29 @@ static f16* aligned(std::vector<f16>& v, size_t n) {
     return reinterpret_cast<f16*>((reinterpret_cast<uintptr_t>(v.data()) + 63) & ~uintptr_t(63));
 }
 
+// Every number of 16 bits comes back, and what lies between two of them goes to the nearer one, from the middle to the even one.
+static int halves() {
+    int wrong = 0;
+    for (uint32_t h = 0; h < 0x7c00; h++) for (uint32_t sign : {0u, 0x8000u}) {
+        const float a = from_half(uint16_t(sign | h)), b = h == 0x7bff ? (sign ? -65536.f : 65536.f) : from_half(uint16_t(sign | (h + 1))), mid = (a + b) / 2;
+        const uint32_t even = sign | (h + (h & 1));
+        wrong += std::fabs(double(a)) != std::ldexp(h >> 10 ? 1024 + (h & 1023) : h & 1023, std::max(int(h >> 10), 1) - 25) || std::signbit(a) != (sign != 0);
+        wrong += to_half(a) != (sign | h) || to_half(mid) != even || to_half(std::nextafter(mid, a)) != (sign | h) || to_half(std::nextafter(mid, b)) != (sign | (h + 1));
+    }
+    wrong += !std::isinf(from_half(0x7c00)) || !std::isnan(from_half(0x7e01)) || to_half(1e9f) != 0x7c00 || to_half(-INFINITY) != 0xfc00 || (to_half(NAN) & 0x7fff) <= 0x7c00;
+    printf("%s numbers of 16 bits: %d wrong\n", wrong ? "FAIL" : "PASS", wrong);
+    return wrong != 0;
+}
+
 int main() {
+    const int off = halves();
     const FlushSubnormals zero;
     const char* names[] = {"direct", "winograd", "winograd + residual", "1x1 + upsampled", "depthwise"};
     const double A = 0.5625, B = 2.25, na = 1 / (2 * A * (A - B)), nb = 1 / (2 * B * (B - A));
     const double G[6][3] = {{1 / (A * B), 0, 0}, {na, 0.75 * na, A * na}, {na, -0.75 * na, A * na}, {nb, 1.5 * nb, B * nb}, {nb, -1.5 * nb, B * nb}, {0, 0, 64 / 27.}};
     std::mt19937 rng(3);
     std::uniform_real_distribution<float> d(-1, 1);
-    int bad = 0;
+    int bad = off;
     std::vector<Case> cases;
     for (int act : {NONE, SILU, RELU, FLOOR}) {
         for (auto [c, o, h, w, k, s] : {std::tuple{16, 32, 7, 9, 1, 1}, {21, 80, 5, 5, 1, 1}, {48, 24, 10, 13, 1, 1}, {40, 32, 9, 15, 3, 2}, {8, 8, 16, 16, 3, 2}, {16, 24, 9, 9, 3, 1}})

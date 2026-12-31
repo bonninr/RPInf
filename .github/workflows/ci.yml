@@ -65,12 +65,17 @@ jobs:
           exit ${bad:-0}
   package:
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-24.04-arm
+    name: package, ${{ matrix.machine }}
+    runs-on: ${{ matrix.machine == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [aarch64, x86_64]
     container: debian:bookworm      # its C library is the oldest that the package has to run with
     timeout-minutes: 15
     steps:
       - name: Tools
-        run: apt-get update -qq && apt-get install -yqq --no-install-recommends g++ git ca-certificates python3-venv
+        run: apt-get update -qq && apt-get install -yqq --no-install-recommends g++ git ca-certificates python3-venv qemu-user
       - uses: actions/checkout@v7
       - name: Build
         run: |
@@ -81,9 +86,21 @@ jobs:
           python3 -m venv /tmp/use && /tmp/use/bin/pip install -q dist/*.whl
           cp -r tests /tmp/tests && cd /tmp/tests && /tmp/use/bin/python -c "import rpinf; print(rpinf.__file__)"
           /tmp/use/bin/python test_python.py && /tmp/use/bin/python test_adapt.py
+      - name: Test the choice of kernels
+        env:
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          cd /tmp/tests; p=/tmp/use/bin/python
+          if [ "$MACHINE" = aarch64 ]; then
+            $p test_choice.py a76
+            for c in cortex-a72 cortex-a53; do echo "== $c"; WRAP="qemu-aarch64 -cpu $c" qemu-aarch64 -cpu $c $p test_choice.py a72; done      # Raspberry Pi 4 and 3
+          else
+            $p test_choice.py avx2
+            echo "== without AVX"; RPINF_KERNELS=sse qemu-x86_64 -cpu Nehalem $p test_choice.py run
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: package
+          name: package-${{ matrix.machine }}
           path: dist/*.whl
   release:
     if: ${{ github.ref_type == 'tag' && github.event_name == 'push' }}
@@ -99,7 +116,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: package
+          pattern: package-*
+          merge-multiple: true
           path: dist
       - name: Release
         run: |

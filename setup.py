@@ -1,4 +1,5 @@
-"""Compiles the engine into a shared library beside the Python files. Only on 64-bit ARM Linux: elsewhere the package checks and converts."""
+"""Compiles the engine into shared libraries beside the Python files, one for each kind of processor; python/rpinf/library.py chooses. On 64-bit Linux:
+elsewhere the package checks and converts."""
 import os
 import platform
 import subprocess
@@ -9,9 +10,12 @@ from setuptools import setup
 from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.command.build_py import build_py
 
-BOARD = platform.system() == "Linux" and platform.machine() == "aarch64"
 SOURCES = "model exact engine lazy detect gate tokens video hevc capi".split()
-FLAGS = "-std=c++20 -O3 -Wall -mcpu=cortex-a76 -pthread -fPIC -fvisibility=hidden -Isrc".split()
+FLAGS = "-std=c++20 -O3 -Wall -pthread -fPIC -fvisibility=hidden -Isrc".split()
+# Kind of processor: flags of the compiler, more sources, the generator of assembly.
+ENGINES = {"aarch64": {"a76": (["-mcpu=cortex-a76"], [], "neon"), "a72": (["-mcpu=cortex-a72"], ["float32"], "a72")},
+           "x86_64": {"avx2": (["-mavx2", "-mfma"], ["float32"], None), "sse": (["-msse4.1"], ["float32"], None)}}
+BOARD = platform.system() == "Linux" and platform.machine() in ENGINES and sys.maxsize > 2**32
 
 
 class Build(build_py):
@@ -19,15 +23,21 @@ class Build(build_py):
         super().run()
         if not BOARD or self.editable_mode:
             return
-        work, compiler = os.path.join("build", "library"), os.environ.get("CXX", "g++")
-        os.makedirs(work, exist_ok=True)
-        kernels = os.path.join(work, "neon_kernels.S")
-        subprocess.check_call([sys.executable, "kernels/neon.py", kernels])
-        parts = [(f"src/{s}.cpp", os.path.join(work, s + ".o")) for s in SOURCES] + [(kernels, os.path.join(work, "neon_kernels.o"))]
-        with ThreadPoolExecutor(3) as pool:
-            list(pool.map(lambda p: subprocess.check_call([compiler, *FLAGS, "-c", p[0], "-o", p[1]]), parts))
-        out = os.path.join(self.build_lib, "rpinf", "librpinf.so")
-        subprocess.check_call([compiler, "-shared", "-pthread", "-Wl,-Bsymbolic", "-Wl,--no-undefined", *(o for _, o in parts), "-o", out])
+        compiler, jobs, links = os.environ.get("CXX", "g++"), [], []
+        for kind, (flags, more, generator) in ENGINES[platform.machine()].items():
+            work = os.path.join("build", "library-" + kind)
+            os.makedirs(work, exist_ok=True)
+            parts = [(f"src/{s}.cpp", os.path.join(work, s + ".o")) for s in SOURCES + more]
+            if generator:
+                kernels = os.path.join(work, "kernels.S")
+                subprocess.check_call([sys.executable, f"kernels/{generator}.py", kernels])
+                parts.append((kernels, os.path.join(work, "kernels.o")))
+            jobs += [[compiler, *FLAGS, *flags, "-c", a, "-o", b] for a, b in parts]
+            links.append([compiler, "-shared", "-pthread", "-Wl,-Bsymbolic", "-Wl,--no-undefined", *(b for _, b in parts), "-o", os.path.join(self.build_lib, "rpinf", f"librpinf-{kind}.so")])
+        with ThreadPoolExecutor(min(3, os.cpu_count() or 1)) as pool:
+            list(pool.map(subprocess.check_call, jobs))
+        for l in links:
+            subprocess.check_call(l)
 
 
 class Wheel(bdist_wheel):
