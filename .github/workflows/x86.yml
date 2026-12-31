@@ -127,7 +127,7 @@ jobs:
           wait
           for n in LibreYOLO26n LibreYOLO9t LibreDFINEn LibreRFDETRn; do /tmp/v/bin/python tools/convert.py networks/$n.onnx networks/$n.rpy || touch build/bad; done
       - uses: actions/upload-artifact@v7
-        if: ${{ hashFiles('build/bad') != '' }}
+        if: ${{ always() && hashFiles('build/bad') != '' }}
         with:
           name: exports
           path: networks/Libre[DR]*.onnx

@@ -555,6 +555,14 @@ template <class W, class B> void pack_pairs(f16* d, int n, int k, W&& weight, B&
     pack_wino_dot(d + n, n, k, weight);
 }
 using PairFn = void (*)(const int16_t* const* rows, size_t ks, size_t k8, const f16* w, f16* out, size_t os_bytes, f16 floor, f16 unit);
+// Pixels at once: as many as leave their sums of 16 outputs in registers.
+#if defined __AVX2__
+constexpr int kPairRun = 6;
+#elif defined __aarch64__
+constexpr int kPairRun = kRun;
+#else
+constexpr int kPairRun = 3;
+#endif
 extern "C" const PairFn rpy_pairs_table[6][kRun];      // [none, SiLU, ReLU] x [16 outputs, 8 outputs], [pixels - 1]
 extern "C" f16 rpy_largest(const f16* x, size_t pixels, size_t vectors, size_t step);       // absolute value
 extern "C" void rpy_to_pairs(const f16* x, int16_t* q, size_t pixels, size_t vectors, size_t step, f16 scale);
@@ -564,7 +572,7 @@ extern "C" void rpy_to_pairs(const f16* x, int16_t* q, size_t pixels, size_t vec
 inline size_t pairs_scratch(int c, int w, int k, int rows) { return size_t(round_up(c, 8)) * (k == 1 ? 128 : size_t(rows + 1) * size_t(w) + 1) / 2 + 64; }
 inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1, f16* buf, int c0 = 0, int c1 = 1 << 30) {
     const int ks = k * k, K = round_up(x.c, 8), O = round_up(y.c, 8), fresh = (k == 1 ? 1 : s * s) * K * 2;
-    const int NB = std::max(kRun, std::min(126, 16384 / fresh) / kRun * kRun);
+    const int NB = std::max(kPairRun, std::min(126, 16384 / fresh) / kPairRun * kPairRun);
     int16_t* const q = reinterpret_cast<int16_t*>(buf);
     const int16_t* rows[128 * 9];
     const size_t row = size_t(x.w) * size_t(K);
@@ -594,8 +602,8 @@ inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const 
             rpy_to_pairs(p, q, size_t(e - b), size_t(K / 8), size_t(x.cs), scale(rpy_largest(p, size_t(e - b), size_t(K / 8), size_t(x.cs))));
         }
         const int16_t** r = rows;
-        for (int g = b; g < e; g += kRun)
-            for (int t = 0, T = std::min(kRun, e - g); t < T; t++) {
+        for (int g = b; g < e; g += kPairRun)
+            for (int t = 0, T = std::min(kPairRun, e - g); t < T; t++) {
                 if (k == 1) { *r++ = q + size_t(g + t - b) * K; if (t + 1 == T) break; continue; }
                 const int oy = (g + t) / y.w * s - pad, ox = (g + t) % y.w * s - pad;
                 for (int i = 0; i < ks; i++) {
@@ -607,8 +615,8 @@ inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const 
         const f16* wg = w;
         for (int o = 0, n; o < O; o += n) {
             n = O - o <= 8 ? 8 : 16, r = rows;
-            for (int g = b; g < e; g += kRun) {
-                const int T = std::min(kRun, e - g);
+            for (int g = b; g < e; g += kPairRun) {
+                const int T = std::min(kPairRun, e - g);
                 rpy_pairs_table[act * 2 + (n == 8)][T - 1](r, size_t(ks), size_t(K / 8), wg, y.p + size_t(g) * y.cs + o, size_t(y.cs) * kSize, act.floor, unit);
                 r += ks * T;
             }

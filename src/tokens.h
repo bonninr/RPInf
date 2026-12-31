@@ -195,7 +195,7 @@ template <class F> inline void multiply(const Product& p, const void* in, size_t
     const int16_t* rows[kTokens];
     float unit[kTokens];
     for (int t = 0, T; t < tokens; t += T) {
-        T = std::min(kRun, tokens - t);
+        T = std::min(kPairRun, tokens - t);
         const f16* const from = static_cast<const f16*>(in) + size_t(t) * step;
         const float top = std::max(rpy_largest(from, size_t(T), size_t(p.k / 8), step), 1e-20f);
         rpy_to_pairs(from, q + size_t(t) * size_t(p.k), size_t(T), size_t(p.k / 8), step, kInput / top), unit[t] = top / kInput;
@@ -204,7 +204,7 @@ template <class F> inline void multiply(const Product& p, const void* in, size_t
     const f16* w = p.w;
     for (int o = 0, m, O = round_up(p.n, 8); o < O; o += m, w += pairs_size(p.k, m)) {
         m = O - o <= 8 ? 8 : 16;
-        for (int t = 0, T; t < tokens; t += T) T = std::min(kRun, tokens - t), rpy_pairs_table[NONE * 2 + (m == 8)][T - 1](rows + t, 1, size_t(p.k / 8), w, part + t * m, size_t(m) * kSize, 0, unit[t]);
+        for (int t = 0, T; t < tokens; t += T) T = std::min(kPairRun, tokens - t), rpy_pairs_table[NONE * 2 + (m == 8)][T - 1](rows + t, 1, size_t(p.k / 8), w, part + t * m, size_t(m) * kSize, 0, unit[t]);
         done(o, m, part);
     }
 }
@@ -379,7 +379,7 @@ inline float softmax(f16* s, int n, int N) {
     V top = vld1q_f16(s), sum = vdupq_n_f16(0);
     for (int j = 8; j < N; j += 8) top = vmaxq_f16(top, vld1q_f16(s + j));
     top = vdupq_n_f16(vmaxvq_f16(top));
-    for (int j = 0; j < N; j += 8) { const V y = exp_of(vsubq_f16(vld1q_f16(s + j), top)); vst1q_f16(s + j, y), sum = vaddq_f16(sum, y); }
+    for (int j = 0; j < N; j += 8) { const Exp e = short_exp(vsubq_f16(top, vld1q_f16(s + j))); const V y = vmulq_f16(e.power, e.rest); vst1q_f16(s + j, y), sum = vaddq_f16(sum, y); }
     return vaddvq_f16(sum);
 }
 #else

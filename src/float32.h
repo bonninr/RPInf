@@ -168,8 +168,20 @@ private:
     }
 };
 #else
+// The exponential with fewer steps, as above: relative error of 1e-4 at most.
+#ifdef __AVX2__
+inline V to_exponent(V z) { return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_castps_si256(z), 23)); }
+#else
+inline V to_exponent(V z) { auto f = [](__m128 v) { return _mm_castsi128_ps(_mm_slli_epi32(_mm_castps_si128(v), 23)); }; return {f(z.l), f(z.h)}; }
+#endif
+inline Exp short_exp(V x) {                                 // e^-x = power * rest
+    const V large = vdupq_n_f16(12582912 + 127), y = vminq_f16(vmaxq_f16(x, vdupq_n_f16(-87)), vdupq_n_f16(87));
+    const V z = vfmsq_f16(large, y, vdupq_n_f16(1.44269504f)), r = vfmaq_f16(y, vsubq_f16(z, large), vdupq_n_f16(0.693147181f));
+    const V p = vfmaq_f16(vdupq_n_f16(-1.00016415f), r, vfmaq_f16(vdupq_n_f16(0.50496334f), r, vdupq_n_f16(-0.16566846f)));
+    return {to_exponent(z), vfmaq_f16(vdupq_n_f16(0.99992806f), r, p)};
+}
 struct Silu {
-    V operator()(V x) const { const Exp e = exp_parts(vsubq_f16(vdupq_n_f16(0), x)); return vdivq_f16(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
+    V operator()(V x) const { const Exp e = short_exp(x); return vdivq_f16(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
 };
 struct Gelu {       // as above
     V operator()(V x) const {

@@ -61,7 +61,7 @@ Accuracy on the Pi, against the original network in ONNX Runtime with fp32 on th
 | CS3Darknet-focus-m | same best class | | 98.6 % | 92.2 % |
 
 All weights are third-party ones; those of YOLO26 were used for these measurements only. LibreYOLO26 has trained weights under Apache-2.0;
-`LibreYOLO("LibreYOLO26n.pt").export(format="onnx")` writes the file for `rpinf.load()`. Its sizes n and s for boxes were measured here, times from Python.
+`LibreYOLO("LibreYOLO26n.pt").export(format="onnx")` writes the file for `rpinf.load()`, likewise for its YOLO9, D-FINE and RF-DETR networks. Its sizes n and s for boxes were measured here, times from Python.
 
 ## From Python
 

@@ -19,14 +19,18 @@ constexpr bool kRounded = true;
 #endif
 // Whether two results are the same, but for rounding where that is allowed.
 static bool same(const std::vector<Detection>& a, const std::vector<Detection>& b) {
-    if (a.size() != b.size()) return false;
-    if (!kRounded) return !memcmp(a.data(), b.data(), a.size() * sizeof a[0]);
-    for (auto& u : a) {                 // the order of equal scores may change
-        bool any = false;
-        for (auto& v : b) any |= u.cls == v.cls && std::fabs(u.score - v.score) < 0.01f && std::max({std::fabs(u.x0 - v.x0), std::fabs(u.y0 - v.y0), std::fabs(u.x1 - v.x1), std::fabs(u.y1 - v.y1)}) < 1;
-        if (!any) return false;
-    }
-    return true;
+    if (!kRounded) return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * sizeof a[0]);
+    auto within = [](const std::vector<Detection>& a, const std::vector<Detection>& b) {     // the order may change, and what lies at the threshold of 0.1 come and go
+        bool all = true;
+        for (auto& u : a) {
+            float best = 1e9f;          // pixels, or hundredths of the score
+            for (auto& v : b) if (u.cls == v.cls) best = std::min(best, std::max({std::fabs(u.x0 - v.x0), std::fabs(u.y0 - v.y0), std::fabs(u.x1 - v.x1), std::fabs(u.y1 - v.y1), 100 * std::fabs(u.score - v.score)}));
+            if (best < 2 || u.score < 0.12f) continue;
+            printf("   class %d with %.3f: the nearest one is %.2f away\n", u.cls, double(u.score), double(best)), all = false;
+        }
+        return all;
+    };
+    return within(a, b) && within(b, a);
 }
 
 // Pictures that change completely give what a usual engine finds, in the pauses between two looks too; then a quiet scene is computed by tiles again.

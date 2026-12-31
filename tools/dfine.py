@@ -145,8 +145,12 @@ class Network:
             y = self.add(LINEAR, t, self.like(t), products=[first], like=y)
             features.append(self.add(NORM, y, self.like(t), norm=norm, like=features[-1] if features else None))
             logits.append(self.add(LINEAR, features[-1], self.like(t, len(classes[0])), products=[classes], like=logits[-1] if logits else None))
-        table = self.const["model.decoder.anchors"].reshape(-1, 4).astype(np.float64)
-        seen = np.isfinite(table).all(1)
+        # the places of all positions as logits; those that are never chosen are infinite, in other exports 10000
+        table = self.const.get("model.decoder.anchors")
+        if table is None:
+            table = next(self.const[i] for n in self.names.values() if n.op_type in ("GatherElements", "Add") for i in n.input if i in self.const and self.const[i].shape == (1, sum(t.h * t.w for t in levels), 4))
+        table = table.reshape(-1, 4).astype(np.float64)
+        seen = (np.abs(table) < 1000).all(1)
         assert len(table) == sum(t.h * t.w for t in levels), "the export has anchors for another size of the picture"
         table = np.where(seen[:, None], 1 / (1 + np.exp(-np.where(seen[:, None], table, 0))), 0)
         best = self.add(TOPK, logits, T(D + 8, Q, 1), features, k=len(levels), table=table)

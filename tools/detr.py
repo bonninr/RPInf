@@ -59,6 +59,7 @@ class Layer:
         self.kind, self.x, self.y, self.z, self.out, self.k, self.s, self.act, self.extra = kind, x, y, z, out, k, s, act, extra
         self.norm, self.scale, self.table = norm, scale, table
         self.products = [(np.asarray(w, np.float64), np.asarray(b, np.float64)) for w, b in products]     # W [out][in], b
+        assert all(w.shape[0] == len(b) for w, b in self.products), "a product and what is added to it have different sizes"
         self.quant = None               # per product what quantized() returns
 
 
@@ -143,10 +144,14 @@ def build(model, queries, all_classes=False):
         p = f"{e}encoder.layer.{i}."
         first = users[f"model.{p}norm1.weight"][0]
         every = made[first.input[0]].op_type == "Reshape"       # this block attends over all windows
-        qkv = next(m for m in users[first.output[0]] if m.op_type == "MatMul")
-        a = [value(f"model.{p}attention.attention.{q}.bias") for q in ("query", "key", "value")]
+        qkv = [m for m in users[first.output[0]] if m.op_type == "MatMul"]
+        a = [f"{p}attention.attention.{q}" for q in ("query", "key", "value")]
+        if len(qkv) == 1:                   # one product for all three
+            a = value(qkv[0].input[1]).T, np.concatenate([value(f"model.{q}.bias") for q in a])
+        else:
+            a = tuple(np.concatenate(v) for v in zip(*(linear(q) for q in a)))
         maps = T(3 * C, N, 1)
-        add(LINEAR, x, maps, k=1, norm=norm(p + "norm1"), products=[(value(qkv.input[1]).T, np.concatenate(a))])
+        add(LINEAR, x, maps, k=1, norm=norm(p + "norm1"), products=[a])
         y = add(ATTEND, *[T(C, N, 1, maps, 0), T(C, N, 1), T(C, N, 1, maps, C), T(C, N, 1, maps, 2 * C)], k=heads, s=N if every else n, extra=64 ** -0.5)
         x = add(LINEAR, y, T(C, N, 1), z=x, scale=value(f"model.{p}layer_scale1.lambda1"), products=[linear(p + "attention.output.dense")])
         x = add(FEED, x, T(C, N, 1), k=1, s=4 * C, act=GELU, norm=norm(p + "norm2"), scale=value(f"model.{p}layer_scale2.lambda1"), products=[linear(p + "mlp.fc1"), linear(p + "mlp.fc2")])
