@@ -61,7 +61,7 @@ Accuracy on the Pi, against the original network in ONNX Runtime with fp32 on th
 | CS3Darknet-focus-m | same best class | | 98.6 % | 92.2 % |
 
 All weights are third-party ones; those of YOLO26 were used for these measurements only. LibreYOLO26 has trained weights under Apache-2.0;
-`LibreYOLO("LibreYOLO26n.pt").export(format="onnx")` writes the file for `rpinf.load()`, likewise for its YOLO9, D-FINE and RF-DETR networks. Its sizes n and s for boxes were measured here, times from Python.
+`LibreYOLO("LibreYOLO26n.pt").export(format="onnx")` writes the file for `rpinf.load()`, likewise for its YOLO9, D-FINE and RF-DETR networks. LibreYOLO26 n and s for boxes were measured here, times from Python.
 
 ## From Python
 
@@ -83,7 +83,17 @@ takes the right one by itself:
 | `avx2` | PCs with AVX2 and FMA | 32-bit floats, 16-bit integers |
 | `sse` | PCs with SSE4.1 | 32-bit floats, 16-bit integers |
 
-The same model files run on all of them. The environment variable `RPINF_KERNELS` chooses one by hand. numpy is the only dependency of running networks.
+The same model files run on all of them. The environment variable `RPINF_KERNELS` chooses one by hand. On two cores of an EPYC 9V74 (four threads),
+from the bytes of the picture to boxes, networks in 16 bits:
+
+| Network | Size | `avx2` | `sse` |
+|---|---|---|---|
+| YOLO9-t | 640 px | **16.5 ms** | 38.3 ms |
+| LibreYOLO26n | 640 px | **23.6 ms** | 52.7 ms |
+| D-FINE-N | 640 px | **25.9 ms** | 57.4 ms |
+| RF-DETR nano, 100 of its 300 queries | 384 px | **105 ms** | 236 ms |
+
+numpy is the only dependency of running networks.
 
 Median time of `m(frame)` with YOLO9-t in 8 bits and 4 threads, scaling and results included:
 
