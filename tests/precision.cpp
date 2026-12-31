@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
         plain.run_serial([&](size_t i) {
             if (j == n || layers[j] != i) return;
             const Op& o = exact.ops()[j];
-            const bool boxes = o.type == TOPK || o.type == MOVE;
+            const bool boxes = o.type == TOPK || o.type == MOVE || o.type == SIDES;
             const std::vector<float> y = values(plain, o.out, boxes), want_y = values(exact, o.out);
             follow.layer(j);
             std::vector<float> alone = values(follow, o.out);

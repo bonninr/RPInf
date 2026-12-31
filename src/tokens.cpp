@@ -1,6 +1,6 @@
 // Layers of transformer networks in the engine: what a model says about them, how they are cut into stripes and what those read.
 // The model file describes them in tools/detr.py and tools/dfine.py.
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+#ifdef __aarch64__
 #include "tokens.h"
 
 #include <algorithm>
@@ -15,6 +15,15 @@ namespace {
 constexpr uint32_t kNone = ~0u;
 enum Before { NORMED = 1, SHIFTED = 2 };    // k of LINEAR and FEED: the input is normalized; in1 is added to it before
 size_t up16(size_t n) { return (n + 15) & ~size_t(15); }
+// Numbers that are in fp16 in the file.
+void from_halves(const void* from, f16* to, size_t n) {
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+    memcpy(to, from, 2 * n);
+#else
+    const uint16_t* const h = static_cast<const uint16_t*>(from);
+    for (size_t i = 0; i < n; i++) to[i] = vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h[i]))), 0);
+#endif
+}
 }  // namespace
 
 // Where the parts of the weights of an operation lie after packing, in elements.
@@ -29,7 +38,7 @@ Engine::Parts Engine::parts(const Op& o) const {
     for (int i = 0; i < q.products; i++) q.p[i] = {q.k[i], q.n[i], q.dot, nullptr};
     size_t at = q.norm ? up16(norm_size(q.norm)) : 0;
     q.scale_at = at, at += up16(size_t(q.scale));
-    q.table_at = at, at += up16(q.halves ? q.table : 2 * q.table);
+    q.table_at = at, at += up16(q.halves ? q.table : q.table * 4 / kSize);
     const f16* const w = w_ + (w_ ? w_off_[size_t(&o - ops_.data())] : 0);
     for (int i = 0; i < q.products; i++) q.p[i].w = w + at, at += (q.p[i].size() + 31) & ~size_t(31);
     q.size = (at + 31) & ~size_t(31);
@@ -66,7 +75,7 @@ void Engine::pack_token(size_t i, const float* values) {
         v += 2 * q.norm + 1;
     }
     for (int c = 0; c < q.scale; c++) w[q.scale_at + size_t(c)] = f16(*v++);
-    memcpy(w + q.table_at, v, q.table * (q.halves ? 2 : 4));
+    if (q.halves) from_halves(v, w + q.table_at, q.table); else memcpy(w + q.table_at, v, q.table * 4);
     v += q.halves ? (q.table + 1) / 2 : q.table;
     for (int j = 0; j < q.products; j++) {
         const Product& p = q.p[j];
@@ -76,6 +85,7 @@ void Engine::pack_token(size_t i, const float* values) {
         if (p.dot) {
             const float *inv = v, *zero = v + k, *out = zero + k;
             const int8_t* const from = reinterpret_cast<const int8_t*>(out + 3 * n);
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             std::vector<DotOutput> outputs(static_cast<size_t>(O));
             const float* const next = o.type == FEED && j == 0 ? v + q.values(p.k, p.n) : nullptr;      // what quantizes the inputs of the second product
             for (size_t c = 0; c < n; c++) outputs[c] = {double(out[c]), double(out[n + c]), double(out[2 * n + c]), next ? next[c] : 0, next ? next[n + c] : 0};
@@ -83,8 +93,23 @@ void Engine::pack_token(size_t i, const float* values) {
             pack_scales(inv, zero, p.k, d);
             dot_groups(p.k, O, reinterpret_cast<const char*>(d + 2 * k), [&](int g, bool eight, const char* to) {
                 pack_group(const_cast<char*>(to), eight ? 8 : 16, p.k, true, &outputs[size_t(g)], z.data(), [&](int c, int in) { return size_t(g + c) < n ? int(from[size_t(g + c) * k + size_t(in)]) : 0; }); });
+#else
+            auto weight = [&](int c, int in) { return size_t(c) < n ? int(from[size_t(c) * k + size_t(in)]) : 0; };
+            pack_byte_scales(inv, zero, p.k, d), d += 2 * k;
+            for (int g = 0, m; g < O; g += m) {
+                m = O - g <= 8 ? 8 : 16;
+                pack_bytes(d, m, p.k, [&](int c, int in) { return weight(g + c, in); }, [&](int c) {
+                    if (size_t(g + c) >= n) return 0.;
+                    double sum = 0;
+                    for (int in = 0; in < p.k; in++) sum += double(weight(g + c, in)) * double(zero[in]);
+                    return double(out[2 * n + size_t(g + c)]) - double(out[g + c]) * sum;
+                }, [&](int c) { return size_t(g + c) < n ? out[g + c] : 0.f; });
+                d += bytes_size(p.k, m);
+            }
+#endif
         } else {
-            const f16* const from = reinterpret_cast<const f16*>(v + n);
+            std::vector<f16> from(n * k);
+            from_halves(v + n, from.data(), n * k);
             for (int g = 0, m; g < O; g += m) {
                 m = O - g <= 8 ? 8 : 16;
                 for (int c = 0; c < m; c++) *d++ = g + c < p.n ? f16(v[g + c]) : f16(0);
@@ -193,13 +218,19 @@ void Engine::exec_token(const Task& t) const {
         const Map v = map(o.in1);
         const int kd = x.c / k, dv = v.c / k;
         for (int r = t.r0, h = r % k; r < t.r1; r++, h = r % k)
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             if (q.dot) pack_head_dot(pixel(x, r / k * s) + h * kd, size_t(x.cs), pixel(v, r / k * s) + h * dv, size_t(v.cs), s, y.row(r), kd, dv);
-            else pack_head(x, v, y.row(r), r / k * s, s, kd, dv, h, scale);
+            else
+#endif
+            pack_head(x, v, y.row(r), r / k * s, s, kd, dv, h, scale);
         break;
     }
     case ATTEND:
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         if (q.dot) attend_dot(x, map(o.in1), y, k, s, scale, p0, p1, scratch(attend_dot_scratch(s, x.c / k)));
-        else attend(x, map(o.in1), y, k, s, p0, p1, scratch(attend_scratch(s)));
+        else
+#endif
+        attend(x, map(o.in1), y, k, s, p0, p1, scratch(attend_scratch(s)));
         break;
     case TOPK: {
         Map classes[4], features[4];
@@ -219,7 +250,7 @@ void Engine::exec_token(const Task& t) const {
     case GATE: rpy::gate(x, y, q.p[0], w, p0, p1, scratch(gate_scratch(q.p[0]))); break;
     case SIDES: sides(x, map(o.in1), y, floats, p0, p1); break;
     case QUALITY: quality(x, y, k, p0, p1); break;
-    case CONSTANT: for (int p = p0; p < p1; p++) memcpy(pixel(y, p), table + size_t(p) * y.c, size_t(y.c) * 2); break;
+    case CONSTANT: for (int p = p0; p < p1; p++) memcpy(pixel(y, p), table + size_t(p) * y.c, size_t(y.c) * kSize); break;
     }
 }
 

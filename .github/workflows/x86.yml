@@ -68,9 +68,9 @@ jobs:
           mkdir -p build
           python3 kernels/a72.py build/a72_kernels.S
           s=(src/{model,exact,engine,lazy,detect,gate,tokens,float32}.cpp tests/test_{engine,picture,layers,kernels}.cpp)
-          case "$F" in *cortex-a72*) s+=(build/a72_kernels.S);; esac
+          case "$F" in *cortex-a72*) s+=(build/a72_kernels.S tests/test_tokens.cpp); more=tokens;; esac
           printf '%s\n' "${s[@]}" | xargs -P4 -I{} sh -c 'g++ $F -c {} -o build/$(basename {}).o'
-          printf '%s\n' engine picture layers kernels | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
+          printf '%s\n' engine picture layers kernels $more | xargs -P2 -I{} sh -c 'g++ $F build/test_{}.cpp.o build/[!t]*.o build/tokens.cpp.o -o build/test_{}'
       - name: Inner loops on a model of the Cortex-A72
         if: ${{ matrix.kind == 'a72' }}
         run: |
@@ -83,7 +83,7 @@ jobs:
         run: |
           read -r _ checked first <<< "$KIND"
           case "$KIND" in
-            "a72 sanitized 0") t=("test_picture" "test_layers" "test_kernels");;
+            a72|"a72 sanitized 0") t=("test_picture" "test_layers" "test_kernels" "test_tokens");;
             "a72 sanitized"*) t=();;
             *) t=("test_picture" "test_layers" "test_kernels");;
           esac

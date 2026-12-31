@@ -141,19 +141,31 @@ inline V exp_of(V v) { const Exp e = exp_parts(v); return vmulq_f16(e.power, e.r
 #ifdef __aarch64__
 // A Cortex-A72 does one of these operations a cycle, and roundings, conversions and above all divisions take it longer: adding a large number rounds, the bits
 // of the result are the exponent, and a step of Newton makes the estimate of 1 / d exact to 2^-16. The cubic for e^r is off by 1e-4 at most.
+struct Power { float32x4_t two, rest; };                    // e^-x = two * rest
+inline Power short_exp(float32x4_t x) {
+    const float32x4_t large = vdupq_n_f32(12582912 + 127), y = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87)), vdupq_n_f32(87));
+    const float32x4_t z = vfmsq_f32(large, y, vdupq_n_f32(1.44269504f)), r = vfmaq_f32(y, vsubq_f32(z, large), vdupq_n_f32(0.693147181f));    // -y = n ln 2 - r
+    const float32x4_t p = vfmaq_f32(vdupq_n_f32(-1.00016415f), r, vfmaq_f32(vdupq_n_f32(0.50496334f), r, vdupq_n_f32(-0.16566846f)));          // for |r| <= ln 2 / 2
+    return {vreinterpretq_f32_s32(vshlq_n_s32(vreinterpretq_s32_f32(z), 23)), vfmaq_f32(vdupq_n_f32(0.99992806f), r, p)};
+}
+inline float32x4_t inverse(float32x4_t d) { const float32x4_t e = vrecpeq_f32(d); return vmulq_f32(e, vrecpsq_f32(d, e)); }
 struct Silu {
     V operator()(V v) const { return {of(v.l), of(v.h)}; }
 private:
+    static float32x4_t of(float32x4_t x) { const Power e = short_exp(x); return vmulq_f32(x, inverse(vfmaq_f32(vdupq_n_f32(1), e.two, e.rest))); }
+};
+// x Phi(x) = max(x, 0) - a / 2 (1 + c1 a + ... + c6 a^6)^-16 with a = |x|: Abramowitz and Stegun 26.2.19.
+struct Gelu {
+    V operator()(V v) const { return {of(v.l), of(v.h)}; }
+private:
     static float32x4_t of(float32x4_t x) {
-        const float32x4_t large = vdupq_n_f32(12582912 + 127), y = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87)), vdupq_n_f32(87));
-        const float32x4_t z = vfmsq_f32(large, y, vdupq_n_f32(1.44269504f)), r = vfmaq_f32(y, vsubq_f32(z, large), vdupq_n_f32(0.693147181f));    // -y = n ln 2 - r
-        const float32x4_t power = vreinterpretq_f32_s32(vshlq_n_s32(vreinterpretq_s32_f32(z), 23));
-        const float32x4_t p = vfmaq_f32(vdupq_n_f32(kC1), r, vfmaq_f32(vdupq_n_f32(kC2), r, vdupq_n_f32(kC3)));
-        const float32x4_t d = vfmaq_f32(vdupq_n_f32(1), power, vfmaq_f32(vdupq_n_f32(kC0), r, p));
-        const float32x4_t e = vrecpeq_f32(d);
-        return vmulq_f32(x, vmulq_f32(e, vrecpsq_f32(d, e)));
+        const float32x4_t a = vabsq_f32(x);
+        float32x4_t p = vdupq_n_f32(5.3830e-6f);
+        for (float c : {4.88906e-5f, 3.80036e-5f, 3.2776263e-3f, 2.11410061e-2f, 4.98673470e-2f, 1.f}) p = vfmaq_f32(vdupq_n_f32(c), p, a);
+        p = inverse(p);
+        for (int i = 0; i < 4; i++) p = vmulq_f32(p, p);
+        return vfmsq_f32(vmaxq_f32(x, vdupq_n_f32(0)), vmulq_n_f32(a, 0.5f), p);
     }
-    static constexpr float kC0 = 0.99992806f, kC1 = -1.00016415f, kC2 = 0.50496334f, kC3 = -0.16566846f;      // e^-r for |r| <= ln 2 / 2
 };
 #else
 struct Silu {

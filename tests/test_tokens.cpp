@@ -65,12 +65,22 @@ struct Weights {
         auto weight = [&](int o, int i) { return o < n ? a[size_t(o) * k + size_t(i)] : 0; };
         if (dot) {
             std::vector<float> inv(size_t(k), 32.f), zero(size_t(k), 3.f);
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             std::vector<int> z(size_t(k), 3);
             pack_scales(inv.data(), zero.data(), k, d);
             dot_groups(k, round_up(n, 8), reinterpret_cast<const char*>(d + 2 * k), [&](int g, bool eight, const char* to) {
                 DotOutput out[16] = {};
                 for (int i = 0; i < 16 && g + i < n; i++) out[i] = {unit / 32, 1 << 17, b[size_t(g + i)], 32, 3};         // the next product quantizes like this one
                 pack_group(const_cast<char*>(to), eight ? 8 : 16, k, true, out, z.data(), [&](int o, int i) { return int(std::lround(weight(g + o, i) / unit)); }); });
+#else
+            pack_byte_scales(inv.data(), zero.data(), k, d), d += 2 * k;
+            for (int g = 0, m; g < round_up(n, 8); g += m) {
+                m = round_up(n, 8) - g <= 8 ? 8 : 16;
+                auto whole = [&](int o, int i) { return int(std::lround(weight(g + o, i) / unit)); };
+                pack_bytes(d, m, k, whole, [&](int o) { double sum = 0; for (int i = 0; i < k; i++) sum += whole(o, i) * 3; return g + o < n ? b[size_t(g + o)] - unit / 32 * sum : 0; }, [&](int) { return unit / 32; });
+                d += bytes_size(k, m);
+            }
+#endif
         } else
             for (int g = 0, m; g < round_up(n, 8); g += m) {
                 m = round_up(n, 8) - g <= 8 ? 8 : 16;
@@ -138,9 +148,11 @@ static void attention() {
         const double scale = 1 / std::sqrt(d);
         for (int r = 0; r < packed.m.h; r++) pack_head(k.m, v.m, packed.m.row(r), r / heads * n, n, d, d, r % heads, float(scale));
         for (auto [p, e] : {std::pair{0, 3}, {3, n}, {n, all}}) if (p < e) attend(q.m, packed.m, y.m, heads, n, p, e, scratch(attend_scratch(n)));
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         Store y8(c, all), packed8(packed_dot_size(n, d, d), heads * windows, 1, 0);
         for (int r = 0; r < packed8.m.h; r++) pack_head_dot(pixel(k.m, r / heads * n) + r % heads * d, size_t(k.m.cs), pixel(v.m, r / heads * n) + r % heads * d, size_t(v.m.cs), n, packed8.m.row(r), d, d);
         for (auto [p, e] : {std::pair{0, 3}, {3, n}, {n, all}}) if (p < e) attend_dot(q.m, packed8.m, y8.m, heads, n, float(scale), p, e, scratch(attend_dot_scratch(n, d)));
+#endif
         std::vector<double> want(size_t(all) * c);
         for (int p = 0; p < all; p++)
             for (int h = 0; h < heads; h++) {
@@ -151,7 +163,9 @@ static void attention() {
                 for (int j = 0; j < n; j++) for (int i = 0; i < d; i++) want[size_t(p) * c + h * d + i] += s[size_t(j)] / sum * double(pixel(v.m, first + j)[h * d + i]);
             }
         check("attention within windows", y.m, 0.03, [&, c = c](int p, int i) { return want[size_t(p) * c + i]; });
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         check("8 bits: attention within windows", y8.m, 0.1, [&, c = c](int p, int i) { return want[size_t(p) * c + i]; });
+#endif
     }
 }
 
@@ -220,7 +234,7 @@ static void queries() {
         const double t = largest(q);
         int above = 0;
         for (int p = 0; p < 48; p++) above += p % 3 != 1 && largest(p) > t;
-        wrong += t > last || above > i || q % 3 == 1 || memcmp(pixel(best.m, i), pixel(from[q / 36], q % 36), 32);
+        wrong += t > last || above > i || q % 3 == 1 || memcmp(pixel(best.m, i), pixel(from[q / 36], q % 36), 16 * kSize);
         last = t;
     }
     bad += wrong != 0;
@@ -331,7 +345,7 @@ int main() {
     Store x(8, 4000);
     for (int i = 0; i < 32000; i++) pixel(x.m, i / 8)[i % 8] = f16((i - 16000) / 1600.);
     Store y(8, 4000);
-    for (int p = 0; p < 4000; p++) memcpy(pixel(y.m, p), pixel(x.m, p), 16), activate(GELU, pixel(y.m, p), 8);
+    for (int p = 0; p < 4000; p++) memcpy(pixel(y.m, p), pixel(x.m, p), 8 * kSize), activate(GELU, pixel(y.m, p), 8);
     check("GELU", y.m, 0.005, [&](int p, int c) { return gelu(double(pixel(x.m, p)[c])); });
     products(), attention(), windows(), queries(), distributions(), stretched();
     return bad != 0;
