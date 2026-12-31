@@ -609,7 +609,7 @@ inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const 
 constexpr int pairs_rgb_run(int k) { return k == 3 ? 16 : 24; }
 constexpr int kByte = 32;                               // what stands for a step of a byte
 inline size_t pairs_rgb_scratch(int w, int k) { return size_t((k + 2) * (3 * w + 64)) / 2 + 64; }
-template <class F> inline void conv_pairs_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0) {
+template <class F> inline void conv_pairs_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0, int b0 = 0, int b1 = 1 << 30) {
     const int pad = (k - 1) / 2, O = round_up(y.c, 8), n = 3 * iw;
     const size_t row = size_t(n + 64);
     int16_t *const q = reinterpret_cast<int16_t*>(buf), *const outside = q + size_t(k) * row;      // the last k rows by number modulo k; a row of the border
@@ -631,8 +631,8 @@ template <class F> inline void conv_pairs_rgb(F&& fill, int h, int iw, const Map
         const f16* wg = w;
         for (int o = 0, m; o < O; o += m) {
             m = O - o <= 8 ? 8 : 16;
-            for (int b = 0; b < y.w; b += kRun) {
-                const int T = std::min(kRun, y.w - b);
+            for (int b = b0; b < std::min(b1, y.w); b += kRun) {
+                const int T = std::min(kRun, std::min(b1, y.w) - b);
                 const int16_t* at[6 * kRun];
                 for (int j = 0; j < k; j++) for (int t = 0; t < T; t++) at[j * T + t] = rows[j] + size_t(b + t) * size_t(3 * stride);
                 rpy_pairs_table[act * 2 + (m == 8)][T - 1](at, size_t(k), size_t(pairs_rgb_run(k) / 8), wg, y.row(r) + size_t(b) * y.cs + o, size_t(y.cs) * kSize, act.floor, 1.f / (255 * kByte));
@@ -663,8 +663,9 @@ template <class W, class B, class U> void pack_bytes(f16* d, int n, int k, W&& w
 }
 
 // Output pixels [n0, n1) of a 1 x 1 or 3 x 3 convolution. Weights: scales, then the groups. buf: as in conv_pairs.
+// c0, c1: only these columns of whole rows.
 inline size_t bytes_scratch(int c, int w, int k, int rows) { return size_t(round_up(c, 8)) * (k == 1 ? 128 : size_t(rows) * size_t(w) + 1) / 4 + 64; }
-inline void conv_bytes(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1, f16* buf) {
+inline void conv_bytes(const Map& x, const Map& y, int k, int s, int pad, const f16* w, Act act, int n0, int n1, f16* buf, int c0 = 0, int c1 = 1 << 30) {
     const int ks = k * k, K = round_up(x.c, 8), O = round_up(y.c, 8), fresh = (k == 1 ? 1 : s * s) * K;
     const int NB = std::clamp(16384 / fresh / kBytesRun * kBytesRun, kBytesRun, 128);
     int8_t* const q = reinterpret_cast<int8_t*>(buf);
@@ -674,35 +675,40 @@ inline void conv_bytes(const Map& x, const Map& y, int k, int s, int pad, const 
     if (k > 1) {
         first = std::max(0, n0 / y.w * s - pad);
         const int end = std::min(x.h, (n1 - 1) / y.w * s - pad + k);
-        for (int r = first; r < end; r++) rpy_to_bytes(x.row(r), q + size_t(r - first) * row, size_t(x.w), size_t(K / 8), size_t(x.cs), w);
+        const int left = std::max(0, c0 * s - pad), right = std::min(x.w, (std::min(c1, y.w) - 1) * s - pad + k);
+        for (int r = first; r < end; r++) rpy_to_bytes(x.row(r) + size_t(left) * x.cs, q + size_t(r - first) * row + size_t(left) * K, size_t(right - left), size_t(K / 8), size_t(x.cs), w);
         int8_t* const z = q + size_t(std::max(0, end - first)) * row;
         rpy_to_bytes(kZeros, z, 1, size_t(K / 8), 0, w), zero = z;
     }
-    for (int b = n0; b < n1; b += NB) {
-        const int e = std::min(n1, b + NB);
-        if (k == 1) rpy_to_bytes(x.p + size_t(b) * x.cs, q, size_t(e - b), size_t(K / 8), size_t(x.cs), w);
-        const int8_t** r = rows;
-        for (int g = b, T; g < e; g += T, r += ks * T) {
-            T = std::min(kBytesRun, e - g);
-            for (int t = 0; t < T; t++) {
-                if (k == 1) { r[t] = q + size_t(g + t - b) * size_t(K); continue; }
-                const int oy = (g + t) / y.w * s - pad, ox = (g + t) % y.w * s - pad;
-                for (int i = 0; i < ks; i++) {
-                    const int iy = oy + i / k, ix = ox + i % k;
-                    r[i * T + t] = iy >= 0 && iy < x.h && ix >= 0 && ix < x.w ? q + size_t(iy - first) * row + size_t(ix) * size_t(K) : zero;
-                }
-            }
-        }
-        const f16* wg = w + 2 * K;
-        for (int o = 0, n; o < O; o += n) {
-            n = O - o <= 8 ? 8 : 16, r = rows;
+    auto pixels = [&](int p0, int p1) {
+        for (int b = p0; b < p1; b += NB) {
+            const int e = std::min(p1, b + NB);
+            if (k == 1) rpy_to_bytes(x.p + size_t(b) * x.cs, q, size_t(e - b), size_t(K / 8), size_t(x.cs), w);
+            const int8_t** r = rows;
             for (int g = b, T; g < e; g += T, r += ks * T) {
                 T = std::min(kBytesRun, e - g);
-                rpy_bytes_table[act][n == 8][T - 1](r, size_t(ks), size_t(K), wg, y.p + size_t(g) * y.cs + o, size_t(y.cs) * kSize, act.floor, nullptr);
+                for (int t = 0; t < T; t++) {
+                    if (k == 1) { r[t] = q + size_t(g + t - b) * size_t(K); continue; }
+                    const int oy = (g + t) / y.w * s - pad, ox = (g + t) % y.w * s - pad;
+                    for (int i = 0; i < ks; i++) {
+                        const int iy = oy + i / k, ix = ox + i % k;
+                        r[i * T + t] = iy >= 0 && iy < x.h && ix >= 0 && ix < x.w ? q + size_t(iy - first) * row + size_t(ix) * size_t(K) : zero;
+                    }
+                }
             }
-            wg += bytes_size(ks * K, n);
+            const f16* wg = w + 2 * K;
+            for (int o = 0, n; o < O; o += n) {
+                n = O - o <= 8 ? 8 : 16, r = rows;
+                for (int g = b, T; g < e; g += T, r += ks * T) {
+                    T = std::min(kBytesRun, e - g);
+                    rpy_bytes_table[act][n == 8][T - 1](r, size_t(ks), size_t(K), wg, y.p + size_t(g) * y.cs + o, size_t(y.cs) * kSize, act.floor, nullptr);
+                }
+                wg += bytes_size(ks * K, n);
+            }
         }
-    }
+    };
+    if (c0 <= 0 && c1 >= y.w) return pixels(n0, n1);
+    for (int r = n0 / y.w; r < n1 / y.w; r++) pixels(r * y.w + c0, r * y.w + std::min(c1, y.w));
 }
 
 // Rows [r0, r1), both even, of a 1 x 1 convolution of the concatenation of x and u upsampled by 2, see conv_upsample. Weights: scales of x, scales of u,
@@ -739,7 +745,7 @@ inline void conv_bytes_upsample(const Map& x, const Map& u, const Map& y, const 
 // The same of an RGB image. Weights: groups with k runs of so many inputs, of which 3 k are used. fill, border: as in the form for fp16 above.
 constexpr int rgb_run(int k) { return k == 3 ? 12 : 20; }
 inline size_t dot_rgb_scratch(int w, int k) { return size_t((k + 1) * (3 * w + 64)) / 4 + 64; }
-template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0) {
+template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0, int b0 = 0, int b1 = 1 << 30) {
     const int pad = (k - 1) / 2, O = round_up(y.c, 8);
     const size_t row = size_t(3 * iw + 64);
     int8_t *const q = reinterpret_cast<int8_t*>(buf), *const outside = q + size_t(k) * row;        // the last k rows by number modulo k; a row of the border
@@ -758,8 +764,8 @@ template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& 
         const f16* wg = w;
         for (int o = 0, m; o < O; o += m) {
             m = O - o <= 8 ? 8 : 16;
-            for (int b = 0; b < y.w; b += kBytesRun) {
-                const int T = std::min(kBytesRun, y.w - b);
+            for (int b = b0; b < std::min(b1, y.w); b += kBytesRun) {
+                const int T = std::min(kBytesRun, std::min(b1, y.w) - b);
                 const int8_t* at[6 * kBytesRun];
                 for (int j = 0; j < k; j++) for (int t = 0; t < T; t++) at[j * T + t] = rows[j] + size_t(b + t) * size_t(3 * stride);
                 rpy_bytes_table[act][m == 8][T - 1](at, size_t(k), size_t(rgb_run(k)), wg, y.row(r) + size_t(b) * y.cs + o, size_t(y.cs) * kSize, act.floor, nullptr);

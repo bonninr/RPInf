@@ -1,7 +1,7 @@
 // Runs that compute only what changed. The picture is compared with the kept one in blocks of 8 x 8 pixels; every layer computes the tiles
 // of 4 x 4 outputs (4 x 2 on small maps) that see a changed tile of its input. A tile whose new values differ from the kept ones by at most epsilon
 // steps of 8 bits keeps the old ones and counts as unchanged: nothing behind it is computed, and slow changes add up until they pass epsilon.
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+#ifdef __aarch64__
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -66,12 +66,21 @@ bool differ(const char* a, size_t as, size_t ar, const char* b, size_t bs, size_
             }
             if (vmaxvq_u8(most) > limit) return true;
         } else {
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             uint16x8_t any = vdupq_n_u16(0);
             for (int i = 0; i < w; i++) {
                 const f16 *p = reinterpret_cast<const f16*>(a + size_t(i) * as), *q = reinterpret_cast<const f16*>(b + size_t(i) * bs);
                 for (int k = 0; k < c; k += 8) any = vorrq_u16(any, vcgtq_f16(vabdq_f16(vld1q_f16(p + k), vld1q_f16(q + k)), vld1q_f16(limits + k)));
             }
             if (vmaxvq_u16(any)) return true;
+#else
+            uint32x4_t any = vdupq_n_u32(0);
+            for (int i = 0; i < w; i++) {
+                const f16 *p = reinterpret_cast<const f16*>(a + size_t(i) * as), *q = reinterpret_cast<const f16*>(b + size_t(i) * bs);
+                for (int k = 0; k < c; k += 4) any = vorrq_u32(any, vcgtq_f32(vabdq_f32(vld1q_f32(p + k), vld1q_f32(q + k)), vld1q_f32(limits + k)));
+            }
+            if (vmaxvq_u32(any)) return true;
+#endif
         }
     }
     return false;
@@ -134,7 +143,7 @@ void Engine::lazy(float epsilon) {
     }
 }
 
-// Limits for the comparison of a map in fp16, after a full run.
+// Limits for the comparison of a map in floats, after a full run.
 void Engine::limits(size_t i) {
     Kept& k = kept_ops_[i];
     const Tensor& t = t_[ops_[i].out];
@@ -145,9 +154,11 @@ void Engine::limits(size_t i) {
     for (int c = 0; c < round_up(y.c, 8); c += 8) {
         V lo = vdupq_n_f16(0), hi = lo;
         for (int p = 0; p < y.h * y.w; p++) { const V v = vld1q_f16(pixel(y, p) + c); lo = vminq_f16(lo, v), hi = vmaxq_f16(hi, v); }
+        f16 least[8], most[8];
+        vst1q_f16(least, lo), vst1q_f16(most, hi);
         for (int j = 0; j < 8; j++) {
             float step = s[t.c0 + size_t(c + j)];
-            if (step <= 0) step = std::max(float(hi[j]) - float(lo[j]), 0.05f) / 255;
+            if (step <= 0) step = std::max(float(most[j]) - float(least[j]), 0.05f) / 255;
             k.limits[size_t(c + j)] = f16(epsilon_ * step);
         }
     }
@@ -243,9 +254,11 @@ Engine::Bits Engine::fill_wino(const Task& t, Bits need) const {
     part.cs = O, part.bytes = false, part.p = own - ptrdiff_t(t.r0) * y.w * O;
     s.cs = O / 2, s.p = own + size - ptrdiff_t(t.r0) * y.w * s.cs;
     conv_wino(x, part, w, bias, o.extra == RESIDUAL ? &z : nullptr, act(size_t(t.op)), t.r0 / 4, 0, scratch(wino_scratch(x.c, dot)), dot, list, n);
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     if (y.bytes) each_run(need, [&](int a, int b) {
         for (int r = t.r0; r < t.r1; r++) rpy_quantize(at(part, r, 4 * a), reinterpret_cast<int8_t*>(at(s, r, 4 * a)), size_t(std::min(y.w, 4 * b) - 4 * a), size_t(O / 8), 0, bias + O);
     });
+#endif
     return take_over(t, y.bytes ? s : part, false, need);
 }
 
@@ -267,8 +280,8 @@ Engine::Bits Engine::fill(const Task& t, Bits need) const {
     if (packed) {                       // the inputs of the tiles next to each other: a map of h rows
         auto gather = [&](const Map& m, f16* to, int high, int wide) {
             Map g = m;
-            const size_t c = size_t(round_up(m.c, 8)) * (m.bytes ? 1 : 2), step = size_t(m.cs) * 2;
-            g.p = to, g.cs = int(c / 2), g.h = high, g.w = wide * n;
+            const size_t c = size_t(round_up(m.c, 8)) * (m.bytes ? 1 : kSize), step = size_t(m.cs) * kSize;
+            g.p = to, g.cs = int(c / kSize), g.h = high, g.w = wide * n;
             char* d = reinterpret_cast<char*>(to);
             for (int j = 0; j < high; j++)
                 each_run(need, [&](int a, int b) {
@@ -280,16 +293,29 @@ Engine::Bits Engine::fill(const Task& t, Bits need) const {
         };
         s.p = own, s.h = h, s.w = 4 * n;
         const Map gx = gather(x, own + size, h, 4);
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         if (u.p) conv_dot_upsample(gx, gather(u, own + size + size_t(gx.h) * gx.w * gx.cs + 32, h / 2, 2), s, w, act, 0, h, scratch(dot_upsample_scratch(x.c, u.c, s.w)));
         else conv_dot1(gx, s, w, act, 0, h * s.w, scratch(dot1_scratch()));
+#else
+        if (u.p) conv_bytes_upsample(gx, gather(u, own + size + size_t(gx.h) * gx.w * gx.cs + 32, h / 2, 2), s, w, act, 0, h, scratch(bytes_upsample_scratch(x.c, u.c, s.w)));
+        else conv_bytes(gx, s, 1, 1, 0, w, act, 0, h * s.w, scratch(bytes_scratch(x.c, s.w, 1, h)));
+#endif
     } else if (is_dot(o) && !o.in0) {
         each_run(need, [&](int a, int b) {
             const int from = std::max(0, a * kBlock - 8) * 3, to = std::min(width_, b * kBlock + 8) * 3;
             const auto image = [&](int r, int8_t* d) { const uint8_t* p = &seen_[size_t(r) * size_t(width_) * 3]; for (int i = from; i < to; i++) d[i] = int8_t(p[i] ^ 128); };
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+            if (exact_rgb_) return conv_pairs_rgb(image, height_, width_, s, int(o.k), int(o.s), w, act, t.r0, t.r1, scratch(pairs_rgb_scratch(width_, int(o.k))), o.border, 4 * a, std::min(y.w, 4 * b));
+#endif
             conv_dot_rgb(image, height_, width_, s, int(o.k), int(o.s), w, act, t.r0, t.r1, scratch(dot_rgb_scratch(width_, int(o.k))), o.border, 4 * a, std::min(y.w, 4 * b));
         });
     } else if (is_dot(o) && o.k == 3) {
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
         each_run(need, [&](int a, int b) { conv_dot3(x, s, int(o.s), w, act, t.r0, t.r1, scratch(dot3_scratch(x.c, x.w)), o.extra == POOLED, 4 * a, std::min(y.w, 4 * b)); });
+#else
+        const int k = int(o.k), q = int(o.s);
+        each_run(need, [&](int a, int b) { conv_bytes(x, s, k, q, int(o.pad), w, act, t.r0 * y.w, t.r1 * y.w, scratch(bytes_scratch(x.c, x.w, k, (h - 1) * q + k)), 4 * a, std::min(y.w, 4 * b)); });
+#endif
     } else if (o.type == CONV && o.k == 1 && !o.extra && !is_dot(o)) {
         each_run(need, [&](int a, int b) { for (int r = t.r0; r < t.r1; r++) conv_direct(x, s, 1, 1, 0, w, act, r * y.w + 4 * a, r * y.w + std::min(y.w, 4 * b)); });
     } else if (o.type == TILEPOOL4) {
@@ -305,7 +331,7 @@ Engine::Bits Engine::take_over(const Task& t, const Map& s, bool packed, Bits ne
     const int O = round_up(y.c, 8), h = t.r1 - t.r0;
     const f16* const limits = kept_ops_[size_t(t.op)].limits.data();
     Bits changed = 0;
-    const size_t ys = size_t(y.cs) * 2, ss = size_t(s.cs) * 2, bytes = size_t(O) * (y.bytes ? 1 : 2);
+    const size_t ys = size_t(y.cs) * kSize, ss = size_t(s.cs) * kSize, bytes = size_t(O) * (y.bytes ? 1 : kSize);
     int i = 0;
     for (Bits b = need; b; b &= b - 1, i++) {
         const int c = lowest(b), wide = std::min(4, y.w - 4 * c);
