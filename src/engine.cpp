@@ -38,6 +38,8 @@ Engine::Engine(const std::string& path, int threads, bool stream, bool lazy, boo
     if (std::any_of(ops_.begin(), ops_.end(), is_wide)) throw std::runtime_error("this file has its weights in fp32: it is only a reference for tests/precision.cpp");
 #ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
     // Files with 8-bit forms have the exact weights too. Products of 16-bit integers need no other form; without them 8 bits pay where there is no Winograd.
+    // So has the first layer: 16 bits keep these exact in files where no other layer has 8.
+    exact_rgb_ = kPairs || std::none_of(ops_.begin(), ops_.end(), [](const Op& o) { return is_dot(o) && o.in0; });
     for (auto& o : ops_) if (!is_token(o) && o.in0 && (kPairs || (o.k == 3 && o.s == 1 && o.pad == 1))) o.quant = ~0u;
 #endif
     prepare_attention();
@@ -229,42 +231,49 @@ void Engine::pack_dot(size_t i, const float* values) {
     groups(wu, U, [&](int j) { return std::pair{j < u ? c + j : all, 0}; }, wx);
 }
 #else
-// The first layer: runs of pixels as conv_dot_rgb wants them. Others: 8-bit forms, for conv_bytes.
+// The first layer: runs of pixels as conv_pairs_rgb or, only on Arm, conv_dot_rgb wants them. Others, only on Arm: for conv_bytes.
 void Engine::pack_dot(size_t i, const float* values) {
     const Op& o = ops_[i];
     f16* d = w_ + w_off_[i];
-    const int n = int(t_[o.out].c), k = int(o.k), run = rgb_run(k);
+    const int n = int(t_[o.out].c), k = int(o.k);
+    if (!o.in0 && exact_rgb_) {
+        const int run = pairs_rgb_run(k);
+        const float *const w = values + o.weights, *const b = w + size_t(n) * size_t(3 * k * k);
+        for (int g = 0, m; g < round_up(n, 8); g += m) {
+            m = round_up(n, 8) - g <= 8 ? 8 : 16;
+            pack_pairs(d, m, k * run, [&](int q, int j) { const int x = j % run; return g + q < n && x < 3 * k ? w[(size_t(g + q) * 3 + size_t(x % 3)) * size_t(k * k) + size_t(j / run * k + x / 3)] : 0.f; },
+                       [&](int q) { return g + q < n ? b[g + q] : 0.f; });
+            d += pairs_size(k * run, m);
+        }
+        return;
+    }
 #ifdef __aarch64__
-    if (o.in0) {
-        const int c = int(t_[o.in0].c), u = is_up(o) ? int(t_[o.in1].c) : 0, all = c + u, kk = k * k, O = round_up(n, 8);
-        const float *const inv = values + o.quant, *const zero = inv + all, *const out = zero + all;
-        const int8_t* const q8 = reinterpret_cast<const int8_t*>(out + 3 * n);
-        auto weight = [&](int q, int channel, int tap) { return int(q8[(size_t(q) * size_t(all) + size_t(channel)) * size_t(kk) + size_t(tap)]); };
-        auto groups = [&](int from, int channels) {     // these inputs, every channel of a pixel before the next pixel
-            const int K = round_up(channels, 8);
-            for (int g = 0, m; g < O; g += m) {
-                m = O - g <= 8 ? 8 : 16;
-                pack_bytes(d, m, kk * K, [&](int q, int j) { return g + q < n && j % K < channels ? weight(g + q, from + j % K, j / K) : 0; }, [&](int q) {
-                    if (g + q >= n) return 0.;
-                    double sum = 0;
-                    for (int j = 0; j < all; j++) for (int tap = 0; tap < kk; tap++) sum += double(weight(g + q, j, tap)) * double(zero[j]);
-                    return double(out[2 * n + g + q]) - double(out[g + q]) * sum;
-                }, [&](int q) { return g + q < n ? out[g + q] : 0.f; });
-                d += bytes_size(kk * K, m);
-            }
-        };
-        pack_byte_scales(inv, zero, c, d), d += 2 * round_up(c, 8);
-        if (u) pack_byte_scales(inv + c, zero + c, u, d), d += 2 * round_up(u, 8), groups(c, u);
-        return groups(0, c);
-    }
+    const int c = int(t_[o.in0].c), u = is_up(o) ? int(t_[o.in1].c) : 0, all = c + u, kk = k * k, O = round_up(n, 8);
+    const float *const inv = values + o.quant, *const zero = inv + all, *const out = zero + all;
+    const int8_t* const q8 = reinterpret_cast<const int8_t*>(out + 3 * n);
+    auto weight = [&](int q, int channel, int tap) { return int(q8[(size_t(q) * size_t(all) + size_t(channel)) * size_t(kk) + size_t(tap)]); };
+    auto groups = [&](int size, auto&& input) {         // input(q, j): the weight of input j for output q
+        for (int g = 0, m; g < O; g += m) {
+            m = O - g <= 8 ? 8 : 16;
+            pack_bytes(d, m, size, [&](int q, int j) { return g + q < n ? input(g + q, j) : 0; }, [&](int q) {
+                if (g + q >= n) return 0.;
+                double sum = 0;
+                for (int j = 0; j < all; j++) for (int tap = 0; tap < kk; tap++) sum += double(weight(g + q, j, tap)) * double(zero[j]);
+                return double(out[2 * n + g + q]) - double(out[g + q]) * sum;
+            }, [&](int q) { return g + q < n ? out[g + q] : 0.f; });
+            d += bytes_size(size, m);
+        }
+    };
+    auto pixels = [&](int from, int channels) {         // these channels, all of a pixel before the next pixel
+        const int K = round_up(channels, 8);
+        groups(kk * K, [&](int q, int j) { return j % K < channels ? weight(q, from + j % K, j / K) : 0; });
+    };
+    const int run = rgb_run(k);
+    if (!o.in0) return groups(k * run, [&](int q, int j) { const int x = j % run; return x < 3 * k ? weight(q, x % 3, j / run * k + x / 3) : 0; });
+    pack_byte_scales(inv, zero, c, d), d += 2 * round_up(c, 8);
+    if (u) pack_byte_scales(inv + c, zero + c, u, d), d += 2 * round_up(u, 8), pixels(c, u);
+    pixels(0, c);
 #endif
-    const float *const w = values + o.weights, *const b = w + size_t(n) * size_t(3 * k * k);
-    for (int g = 0, m; g < round_up(n, 8); g += m) {
-        m = round_up(n, 8) - g <= 8 ? 8 : 16;
-        pack_pairs(d, m, k * run, [&](int q, int j) { const int x = j % run; return g + q < n && x < 3 * k ? w[(size_t(g + q) * 3 + size_t(x % 3)) * size_t(k * k) + size_t(j / run * k + x / 3)] : 0.f; },
-                   [&](int q) { return g + q < n ? b[g + q] : 0.f; });
-        d += pairs_size(k * run, m);
-    }
 }
 #endif
 
@@ -578,7 +587,15 @@ void Engine::compute(const Task& t, const Map& y) const {
             {
                 static thread_local Input::Scratch rows;
                 if (from_picture_ && direct_) in_.start(rows);
-                conv_dot_rgb([&, whole = RgbRows{direct_ ? image_.data() : seen_.data(), x.w}](int r, int8_t* to) { from_picture_ && direct_ ? in_.row(r, to, rows) : whole(r, to); }, x.h, x.w, y, k, s, w, act, r0, r1, scratch(dot_rgb_scratch(x.w, k)), o.border);
+                auto fill = [&, whole = RgbRows{direct_ ? image_.data() : seen_.data(), x.w}](int r, int8_t* to) { from_picture_ && direct_ ? in_.row(r, to, rows) : whole(r, to); };
+#ifndef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+                if (exact_rgb_) conv_pairs_rgb(fill, x.h, x.w, y, k, s, w, act, r0, r1, scratch(pairs_rgb_scratch(x.w, k)), o.border);
+#endif
+#if defined __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+                conv_dot_rgb(fill, x.h, x.w, y, k, s, w, act, r0, r1, scratch(dot_rgb_scratch(x.w, k)), o.border);
+#elif defined __aarch64__
+                else conv_dot_rgb(fill, x.h, x.w, y, k, s, w, act, r0, r1, scratch(dot_rgb_scratch(x.w, k)), o.border);
+#endif
             }
 #ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
             else if (o.extra == UPSAMPLED) conv_dot_upsample(x, rows(o.in1, r0 / 2), y, w, act, r0, r1, scratch(dot_upsample_scratch(x.c, int(t_[o.in1].c), y.w)));

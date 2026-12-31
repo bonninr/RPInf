@@ -525,7 +525,7 @@ template <class W> void pack_group(char* d, int n, int k, bool low, const DotOut
 // each. That needs no sample pictures, and pmaddwd does twice as many products as floats. scale: of the sums, for inputs of +-1.
 constexpr int kInput = 8191;
 #ifdef __aarch64__
-constexpr bool kPairs = false;                          // but the Cortex-A72 does as many products of floats: only the first layer, which has bytes, comes here
+constexpr bool kPairs = false;                          // but the Cortex-A72 does as many products of floats: only the first layer of precise files, which has bytes, comes here
 #else
 constexpr bool kPairs = true;
 #endif
@@ -606,10 +606,10 @@ inline void conv_pairs(const Map& x, const Map& y, int k, int s, int pad, const 
 
 // Rows [r0, r1) of a 3 x 3 convolution, or of a 6 x 6 one with padding 2, of an RGB image, whose bytes are exact here. Weights: groups with k runs of so many
 // inputs, of which 3 k are used. fill, border: as in the form for Arm above.
-constexpr int rgb_run(int k) { return k == 3 ? 16 : 24; }
+constexpr int pairs_rgb_run(int k) { return k == 3 ? 16 : 24; }
 constexpr int kByte = 32;                               // what stands for a step of a byte
-inline size_t dot_rgb_scratch(int w, int k) { return size_t((k + 2) * (3 * w + 64)) / 2 + 64; }
-template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0) {
+inline size_t pairs_rgb_scratch(int w, int k) { return size_t((k + 2) * (3 * w + 64)) / 2 + 64; }
+template <class F> inline void conv_pairs_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0) {
     const int pad = (k - 1) / 2, O = round_up(y.c, 8), n = 3 * iw;
     const size_t row = size_t(n + 64);
     int16_t *const q = reinterpret_cast<int16_t*>(buf), *const outside = q + size_t(k) * row;      // the last k rows by number modulo k; a row of the border
@@ -635,9 +635,9 @@ template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& 
                 const int T = std::min(kRun, y.w - b);
                 const int16_t* at[6 * kRun];
                 for (int j = 0; j < k; j++) for (int t = 0; t < T; t++) at[j * T + t] = rows[j] + size_t(b + t) * size_t(3 * stride);
-                rpy_pairs_table[act * 2 + (m == 8)][T - 1](at, size_t(k), size_t(rgb_run(k) / 8), wg, y.row(r) + size_t(b) * y.cs + o, size_t(y.cs) * kSize, act.floor, 1.f / (255 * kByte));
+                rpy_pairs_table[act * 2 + (m == 8)][T - 1](at, size_t(k), size_t(pairs_rgb_run(k) / 8), wg, y.row(r) + size_t(b) * y.cs + o, size_t(y.cs) * kSize, act.floor, 1.f / (255 * kByte));
             }
-            wg += pairs_size(k * rgb_run(k), m);
+            wg += pairs_size(k * pairs_rgb_run(k), m);
         }
     }
 }
@@ -732,6 +732,39 @@ inline void conv_bytes_upsample(const Map& x, const Map& u, const Map& y, const 
                 rpy_bytes_table[act][n == 8][T - 1](in, 1, size_t(K), wx, y.p + (size_t(r + j) * y.w + size_t(i)) * y.cs + o, size_t(y.cs) * kSize, act.floor, start);
             }
             wu += bytes_size(U, n), wx += bytes_size(K, n);
+        }
+    }
+}
+
+// The same of an RGB image. Weights: groups with k runs of so many inputs, of which 3 k are used. fill, border: as in the form for fp16 above.
+constexpr int rgb_run(int k) { return k == 3 ? 12 : 20; }
+inline size_t dot_rgb_scratch(int w, int k) { return size_t((k + 1) * (3 * w + 64)) / 4 + 64; }
+template <class F> inline void conv_dot_rgb(F&& fill, int h, int iw, const Map& y, int k, int stride, const f16* w, Act act, int r0, int r1, f16* buf, uint32_t border = 0) {
+    const int pad = (k - 1) / 2, O = round_up(y.c, 8);
+    const size_t row = size_t(3 * iw + 64);
+    int8_t *const q = reinterpret_cast<int8_t*>(buf), *const outside = q + size_t(k) * row;        // the last k rows by number modulo k; a row of the border
+    for (size_t i = 0; i < row; i++) outside[i] = int8_t((border >> i % 3 * 8 & 255) ^ 128);
+    for (int j = 0; j < k; j++) memcpy(q + size_t(j) * row, outside, row);
+    int held[6] = {-9, -9, -9, -9, -9, -9};
+    for (int r = r0; r < r1; r++) {
+        const int8_t* rows[6];
+        for (int j = 0; j < k; j++) {
+            const int in = r * stride - pad + j, slot = (in + k) % k;
+            const bool inside = in >= 0 && in < h;
+            int8_t* const d = q + size_t(slot) * row;
+            rows[j] = inside ? d : outside;
+            if (inside && held[slot] != in) fill(in, d + 3 * pad), held[slot] = in;
+        }
+        const f16* wg = w;
+        for (int o = 0, m; o < O; o += m) {
+            m = O - o <= 8 ? 8 : 16;
+            for (int b = 0; b < y.w; b += kBytesRun) {
+                const int T = std::min(kBytesRun, y.w - b);
+                const int8_t* at[6 * kBytesRun];
+                for (int j = 0; j < k; j++) for (int t = 0; t < T; t++) at[j * T + t] = rows[j] + size_t(b + t) * size_t(3 * stride);
+                rpy_bytes_table[act][m == 8][T - 1](at, size_t(k), size_t(rgb_run(k)), wg, y.row(r) + size_t(b) * y.cs + o, size_t(y.cs) * kSize, act.floor, nullptr);
+            }
+            wg += bytes_size(k * rgb_run(k), m);
         }
     }
 }

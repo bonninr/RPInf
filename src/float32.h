@@ -31,15 +31,6 @@ inline V two_to(V n) {
     auto f = [](float32x4_t v) { return vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(v), vdupq_n_s32(127)), 23)); };
     return {f(n.l), f(n.h)};
 }
-// a / b for b from 1 to 2^126, by two steps of Newton: a division takes the Cortex-A72 10 to 18 cycles per register.
-inline V quotient(V a, V b) {
-    auto f = [](float32x4_t x, float32x4_t y) {
-        float32x4_t r = vrecpeq_f32(y);
-        for (int i = 0; i < 2; i++) r = vmulq_f32(r, vrecpsq_f32(y, r));
-        return vmulq_f32(x, r);
-    };
-    return {f(a.l, b.l), f(a.h, b.h)};
-}
 struct Sums { int32x4_t l, h; };
 inline Sums no_sums() { return {vdupq_n_s32(0), vdupq_n_s32(0)}; }
 inline void in_register(Sums& s) { asm("" : "+w"(s.l), "+w"(s.h)); }
@@ -114,9 +105,6 @@ inline bool any_above(V a, f16 limit) { return _mm256_movemask_ps(_mm256_cmp_ps(
 #else
 inline bool any_above(V a, f16 limit) { return _mm_movemask_ps(_mm_cmpgt_ps(_mm_max_ps(a.l, a.h), _mm_set1_ps(limit))); }
 #endif
-#ifndef __aarch64__
-inline V quotient(V a, V b) { return vdivq_f16(a, b); }
-#endif
 using float16x8_t = V;
 inline f16 vmaxvq_f16(V a) { f16 v[8]; vst1q_f16(v, a); for (int i = 1; i < 8; i++) v[0] = v[0] < v[i] ? v[i] : v[0]; return v[0]; }
 inline f16 vaddvq_f16(V a) { f16 v[8], s = 0; vst1q_f16(v, a); for (f16 u : v) s += u; return s; }
@@ -150,7 +138,26 @@ inline Exp exp_parts(V v) {
 }
 inline V exp_of(V v) { const Exp e = exp_parts(v); return vmulq_f16(e.power, e.rest); }
 // x / (1 + e^-x)
+#ifdef __aarch64__
+// A Cortex-A72 does one of these operations a cycle, and roundings, conversions and above all divisions take it longer: adding a large number rounds, the bits
+// of the result are the exponent, and a step of Newton makes the estimate of 1 / d exact to 2^-16. The cubic for e^r is off by 1e-4 at most.
 struct Silu {
-    V operator()(V x) const { const Exp e = exp_parts(vsubq_f16(vdupq_n_f16(0), x)); return quotient(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
+    V operator()(V v) const { return {of(v.l), of(v.h)}; }
+private:
+    static float32x4_t of(float32x4_t x) {
+        const float32x4_t large = vdupq_n_f32(12582912 + 127), y = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87)), vdupq_n_f32(87));
+        const float32x4_t z = vfmsq_f32(large, y, vdupq_n_f32(1.44269504f)), r = vfmaq_f32(y, vsubq_f32(z, large), vdupq_n_f32(0.693147181f));    // -y = n ln 2 - r
+        const float32x4_t power = vreinterpretq_f32_s32(vshlq_n_s32(vreinterpretq_s32_f32(z), 23));
+        const float32x4_t p = vfmaq_f32(vdupq_n_f32(kC1), r, vfmaq_f32(vdupq_n_f32(kC2), r, vdupq_n_f32(kC3)));
+        const float32x4_t d = vfmaq_f32(vdupq_n_f32(1), power, vfmaq_f32(vdupq_n_f32(kC0), r, p));
+        const float32x4_t e = vrecpeq_f32(d);
+        return vmulq_f32(x, vmulq_f32(e, vrecpsq_f32(d, e)));
+    }
+    static constexpr float kC0 = 0.99992806f, kC1 = -1.00016415f, kC2 = 0.50496334f, kC3 = -0.16566846f;      // e^-r for |r| <= ln 2 / 2
 };
+#else
+struct Silu {
+    V operator()(V x) const { const Exp e = exp_parts(vsubq_f16(vdupq_n_f16(0), x)); return vdivq_f16(x, vfmaq_f16(vdupq_n_f16(1), e.rest, e.power)); }
+};
+#endif
 }  // namespace rpy
